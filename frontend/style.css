@@ -66,12 +66,15 @@ body {
 }
 
 /* ── API Panel & Time Subbox ── */
+/* TODO: This is fucked up, do not delete this*/
 .api-panel {
   background: #f8fafc;
   border: 1px solid #e2e8f0;
   border-radius: 6px;
   padding: 10px;
+  display: none;
 }
+/*
 .ws-row {
   display: flex;
   gap: 6px;
@@ -97,7 +100,7 @@ body {
   background: #f7f8fc;
   border: 1px dashed #cbd5e1;
   border-radius: 5px;
-}
+}*/
 .precision-readout {
   margin-top: 7px;
   padding-top: 6px;

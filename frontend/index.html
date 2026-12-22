@@ -1,323 +1,315 @@
-<!doctype html>
-<html lang="zh-TW">
-    <head>
-        <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <title>台指選擇權策略分析（盤中即時 API 版）</title>
-        <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
-        <link rel="stylesheet" href="/static/style.css" />
-    </head>
-    <body>
-        <!-- ═══════════════════ SIDEBAR ═══════════════════ -->
-        <div id="sidebar">
-            <div id="sidebar-header">
-                <div class="header-top">
-                    <h1>台指選擇權策略分析</h1>
-                    <span id="connBadge" class="conn-badge offline"
-                        >離線手動</span
-                    >
-                </div>
-                <p>Black-Scholes 盤中連續時間定價・無風險利率 1.5%</p>
-            </div>
+<!DOCTYPE html>
+<html lang="zh-Hant" data-palette="intl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>台指選擇權即時損益</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./style_.css">
+  <script src="./app_.js" defer></script>
+</head>
+<body>
+  <header class="masthead" id="masthead">
+    <div class="masthead-inner">
+      <div class="masthead-brand">
+        <h1>台指選擇權即時損益</h1>
+      </div>
 
-            <div id="sidebar-body">
-                <!-- 盤中 API 報價串接設定 -->
-                <div class="section api-panel">
-                    <div class="section-title">
-                        盤中即時報價串接 (Broker API)
-                    </div>
-                    <label>本地端 WebSocket 位址 (Python 報價橋接)</label>
-                    <div class="ws-row">
-                        <!-- 在 index.html 中找到這行 -->
-                        <input
-                            type="text"
-                            id="wsUrl"
-                            value="ws://127.0.0.1:8000/ws/quotes"
-                            placeholder="ws://127.0.0.1:8000/ws/quotes"
-                        />
-                        <!-- <input type="text" id="wsUrl" value="ws://127.0.0.1:8765" placeholder="ws://127.0.0.1:8765"> -->
-                        <button
-                            class="btn btn-primary"
-                            id="btnWsToggle"
-                            onclick="toggleWebSocket()"
-                        >
-                            連線
-                        </button>
-                    </div>
-                    <div class="sim-row">
-                        <button
-                            class="btn btn-sim"
-                            id="btnSimToggle"
-                            onclick="toggleSimFeed()"
-                        >
-                            ⚡ 啟動盤中模擬報價 (Demo)
-                        </button>
-                    </div>
-                </div>
-
-                <!-- 基本參數 -->
-                <div class="section">
-                    <div class="section-title">
-                        基本參數（API 實際報價與合約時間）
-                    </div>
-                    <div class="grid2">
-                        <div>
-                            <label>台指期近月即時價 (TXFR1)</label>
-                            <input
-                                type="number"
-                                id="spotPrice"
-                                value=""
-                                placeholder="等待 API..."
-                                readonly
-                            />
-                        </div>
-                        <div>
-                            <label>時間年化基準</label>
-                            <select
-                                id="timeBasis"
-                                onchange="onTimeConfigChange()"
-                            >
-                                <option value="calendar">
-                                    自然日 365天 (24h/日)
-                                </option>
-                                <option value="trading">
-                                    交易日 252天 (日5h+夜14h)
-                                </option>
-                            </select>
-                        </div>
-                    </div>
-
-                    <div id="intradayTimeBox" class="time-subbox">
-                        <div class="grid2">
-                            <div>
-                                <label>近月合約結算日 (13:30)</label>
-                                <input
-                                    type="text"
-                                    id="deliveryDate"
-                                    value=""
-                                    placeholder="等待 API..."
-                                    readonly
-                                />
-                            </div>
-                            <div>
-                                <label>即時報價時間</label>
-                                <input
-                                    type="text"
-                                    id="lastTickTime"
-                                    value="—"
-                                    readonly
-                                />
-                            </div>
-                        </div>
-                        <div class="precision-readout">
-                            <span
-                                >精確年化時間 T：<strong id="exactTVal"
-                                    >—</strong
-                                ></span
-                            >
-                            <span
-                                >折合剩餘：<strong id="exactHoursVal">—</strong>
-                                小時</span
-                            >
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 策略模板 -->
-                <div class="section">
-                    <div class="section-title">快速套用策略模板</div>
-                    <div class="strategy-picker">
-                        <select
-                            id="strategySelect"
-                            onchange="onStrategySelect()"
-                        >
-                            <option value="">── 選擇策略 ──</option>
-                            <optgroup label="委託人範例與價差策略（2-Legs）">
-                                <option value="bull_put_49000_48000">
-                                    委託人範例：SP 49000 + BP 48000
-                                    (賣權看多價差)
-                                </option>
-                                <option value="bull_call_spread">
-                                    多頭買權價差 Bull Call Spread
-                                </option>
-                                <option value="bear_put_spread">
-                                    空頭賣權價差 Bear Put Spread
-                                </option>
-                                <option value="long_straddle">
-                                    買進跨式 Long Straddle
-                                </option>
-                                <option value="short_straddle">
-                                    賣出跨式 Short Straddle
-                                </option>
-                                <option value="long_strangle">
-                                    買進勒式 Long Strangle
-                                </option>
-                                <option value="short_strangle">
-                                    賣出勒式 Short Strangle
-                                </option>
-                                <option value="calendar_spread">
-                                    時間價差 Calendar Spread
-                                </option>
-                            </optgroup>
-                            <optgroup label="四腳策略（4-Legs）">
-                                <option value="iron_condor">
-                                    鐵兀鷹 Iron Condor
-                                </option>
-                                <option value="iron_butterfly">
-                                    鐵蝴蝶 Iron Butterfly
-                                </option>
-                            </optgroup>
-                        </select>
-                        <button class="btn-apply" onclick="applyStrategy()">
-                            套用
-                        </button>
-                    </div>
-                    <div class="hint-panel" id="hintPanel">
-                        <div class="hint-title" id="hintTitle"></div>
-                        <div class="hint-body" id="hintBody"></div>
-                        <div class="hint-legs" id="hintLegs"></div>
-                    </div>
-                </div>
-
-                <!-- 腳位 -->
-                <div class="section">
-                    <div class="section-title">選擇權腳位（組合商品）</div>
-                    <div id="legsList">
-                        <div class="empty-state">尚未新增腳位</div>
-                    </div>
-                    <button
-                        class="btn btn-primary"
-                        style="width: 100%; margin-top: 6px"
-                        onclick="addLeg()"
-                    >
-                        ＋ 新增腳位
-                    </button>
-                </div>
-
-                <!-- IV 調整 -->
-                <div class="section">
-                    <div class="section-title">波動率壓力測試情境</div>
-                    <label>全體腳位 IV 偏移（在即時反推 IV 上加減）</label>
-                    <div class="slider-row">
-                        <input
-                            type="range"
-                            id="ivAdj"
-                            min="-30"
-                            max="30"
-                            value="0"
-                            step="1"
-                            oninput="onIVChange()"
-                        />
-                        <span class="slider-val" id="ivAdjVal">±0%</span>
-                    </div>
-                </div>
-
-                <!-- 用戶成本輸入 -->
-                <div class="section">
-                    <div class="section-title">用戶保證金 / 成本估算</div>
-                    <div class="cost-panel">
-                        <label>自訂成本或保證金基礎（點數）</label>
-                        <input
-                            type="number"
-                            id="userCost"
-                            value="1000"
-                            placeholder="例：1000"
-                            step="50"
-                            oninput="updateCostReturn()"
-                        />
-                        <div class="cost-note">
-                            輸入此組合單的保證金點數（如 SP 49000 + BP 48000
-                            最大風險為 1000 點），即時計算盤中報酬率。
-                        </div>
-                        <div id="costReturn" style="color: #3d4460">—</div>
-                    </div>
-                </div>
-
-                <!-- 組合概況 -->
-                <div class="section">
-                    <div class="section-title">
-                        組合商品即時總覽 (Portfolio Greeks)
-                    </div>
-                    <div class="info-tiles" id="portfolioTiles">
-                        <div class="tile">
-                            <div class="tile-label">淨收支權利金(建倉)</div>
-                            <div class="tile-value" id="tileNet">—</div>
-                        </div>
-                        <div class="tile">
-                            <div class="tile-label">盤中即時損益</div>
-                            <div class="tile-value" id="tileSpotPnl">—</div>
-                        </div>
-                        <div class="tile">
-                            <div class="tile-label">組合總 Delta</div>
-                            <div class="tile-value" id="tileSpotDelta">—</div>
-                        </div>
-                        <div class="tile">
-                            <div class="tile-label">組合總 Gamma</div>
-                            <div class="tile-value" id="tileSpotGamma">—</div>
-                        </div>
-                        <div class="tile">
-                            <div class="tile-label">Theta (每日 / 每小時)</div>
-                            <div class="tile-value" id="tileSpotTheta">—</div>
-                        </div>
-                        <div class="tile">
-                            <div class="tile-label">組合總 Vega</div>
-                            <div class="tile-value" id="tileSpotVega">—</div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            <!-- /sidebar-body -->
-        </div>
-        <!-- /sidebar -->
-
-        <!-- ═══════════════════ MAIN ═══════════════════ -->
-        <div id="main">
-            <div class="chart-card" id="payoff-card">
-                <div class="chart-header-bar">
-                    <div class="chart-card-title">
-                        即時盤中損益曲線（T+0 理論曲線 vs 結算到期折線）
-                    </div>
-                    <div class="chart-legend-inline">
-                        <span
-                            class="legend-dot"
-                            style="background: #4f46e5"
-                        ></span
-                        >盤中即時損益 (T+0)
-                        <span
-                            class="legend-dot"
-                            style="background: #94a3b8"
-                        ></span
-                        >到期結算損益
-                        <span
-                            class="legend-dot"
-                            style="background: #f59e0b"
-                        ></span
-                        >目前現貨價
-                    </div>
-                </div>
-                <canvas id="payoffChart" height="160"></canvas>
-            </div>
-
-            <div id="greeks-row">
-                <div class="chart-card">
-                    <div class="chart-card-title">Delta（方向暴露）</div>
-                    <canvas id="deltaChart"></canvas>
-                </div>
-                <div class="chart-card">
-                    <div class="chart-card-title">Gamma（曲率 / 加速度）</div>
-                    <canvas id="gammaChart"></canvas>
-                </div>
-                <div class="chart-card">
-                    <div class="chart-card-title">Theta（每日時間價值）</div>
-                    <canvas id="thetaChart"></canvas>
-                </div>
-                <div class="chart-card">
-                    <div class="chart-card-title">Vega（每 1% IV 敏感度）</div>
-                    <canvas id="vegaChart"></canvas>
-                </div>
-            </div>
+      <div class="market-strip" aria-label="台指期貨近月即時資訊">
+        <div class="market-field">
+          <span class="field-label">台指近月</span>
+          <div class="spot-group">
+            <span class="spot-price tabular" id="spot-display">39,640</span>
+            <input
+              type="number"
+              id="spot-input"
+              class="spot-input tabular"
+              step="1"
+              min="1000"
+              max="100000"
+              aria-label="手動輸入台指近月價格"
+              hidden
+            >
+            <span class="spot-change tabular" id="spot-change">+185 (+0.47%)</span>
+          </div>
         </div>
 
-        <script src="/static/app.js"></script>
-    </body>
+        <div class="market-divider" aria-hidden="true"></div>
+
+        <div class="market-field">
+          <span class="field-label">報價時間</span>
+          <span class="market-value tabular" id="tick-time">09:32:18.420</span>
+        </div>
+
+        <div class="market-divider" aria-hidden="true"></div>
+
+        <div class="market-field">
+          <label class="field-label" for="settlement-date">結算日</label>
+          <div class="settlement-group">
+            <input type="date" id="settlement-date" class="date-input tabular">
+            <span class="days-left tabular" id="days-left">剩餘 29 天</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="masthead-controls">
+        <div class="segmented" role="radiogroup" aria-label="報價資料模式">
+          <button type="button" role="radio" aria-checked="true" data-mode="sim">即時模擬</button>
+          <button type="button" role="radio" aria-checked="false" data-mode="manual">手動定價</button>
+        </div>
+
+        <div class="segmented" role="radiogroup" aria-label="損益配色慣例">
+          <button type="button" role="radio" aria-checked="true" data-palette="intl">國際綠賺</button>
+          <button type="button" role="radio" aria-checked="false" data-palette="tw">台股紅賺</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="rail" aria-label="部位設定與 Tick 明細">
+      <section class="panel" aria-labelledby="positions-title">
+        <div class="panel-header">
+          <h2 id="positions-title">選擇權部位</h2>
+          <div class="preset-bar">
+            <select id="strategy-preset" class="select-compact" aria-label="選擇預設策略">
+              <option value="">選擇策略範本</option>
+              <option value="short-put">賣出賣權 (Short Put)</option>
+              <option value="bull-put">賣權多頭價差</option>
+              <option value="bear-call">買權空頭價差</option>
+              <option value="short-straddle">賣出跨式</option>
+              <option value="short-strangle">賣出勒式</option>
+              <option value="iron-condor">鐵禿鷹</option>
+            </select>
+            <button type="button" id="apply-preset" class="btn-secondary">套用</button>
+          </div>
+        </div>
+
+        <div id="legs-list" class="legs-list"></div>
+
+        <div class="legs-footer">
+          <button type="button" id="add-leg" class="btn-primary">新增腳位</button>
+        </div>
+
+        <div class="params-section">
+          <div class="slider-row">
+            <div class="slider-label-line">
+              <label for="iv-offset" class="control-label">全體腳位 IV 偏移</label>
+              <output id="iv-offset-value" for="iv-offset" class="tabular value-accent">0.0%</output>
+            </div>
+            <input
+              type="range"
+              id="iv-offset"
+              min="-20"
+              max="20"
+              step="0.5"
+              value="0"
+              class="range-input"
+            >
+            <div class="slider-scale tabular" aria-hidden="true">
+              <span>-20%</span>
+              <button type="button" id="reset-iv" class="link-button">歸零</button>
+              <span>+20%</span>
+            </div>
+          </div>
+
+          <div class="params-grid">
+            <div class="input-group">
+              <label for="margin-points">保證金 (點)</label>
+              <input type="number" id="margin-points" class="tabular" value="1000" min="1" step="50">
+            </div>
+            <div class="input-group">
+              <label for="risk-free">無風險利率 (%)</label>
+              <input type="number" id="risk-free" class="tabular" value="1.5" min="0" max="20" step="0.1">
+            </div>
+            <div class="input-group">
+              <label for="multiplier">每點價值 (元)</label>
+              <input type="number" id="multiplier" class="tabular" value="50" min="1" step="10">
+            </div>
+          </div>
+
+          <div class="roi-summary">
+            <span class="control-label">保證金即時報酬率</span>
+            <span class="roi-value tabular" id="margin-roi">-2.00%</span>
+          </div>
+          <p class="param-note">採 Black-Scholes 連續定價，Theta 以每年 252 個交易日與每日 19 小時計算。</p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="ticks-title">
+        <div class="panel-header">
+          <h2 id="ticks-title">近月 Tick 明細</h2>
+          <span class="panel-hint">點選列可鎖定價格</span>
+        </div>
+
+        <div class="tick-scroll" tabindex="0" aria-label="可滑動的台指期貨近月 Tick 資料表">
+          <table class="data-table tick-table">
+            <thead>
+              <tr>
+                <th scope="col">時間</th>
+                <th scope="col" class="num">成交價</th>
+                <th scope="col" class="num">跳動</th>
+                <th scope="col" class="num">單量</th>
+                <th scope="col" class="num">總量</th>
+              </tr>
+            </thead>
+            <tbody id="tick-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </aside>
+
+    <div class="stage">
+      <section class="panel kpi-panel" aria-label="組合即時總覽">
+        <div class="kpi-grid">
+          <div class="kpi-cell">
+            <span class="kpi-label">淨權利金</span>
+            <span class="kpi-value tabular" id="kpi-credit">+1,600.0 點</span>
+            <span class="kpi-sub tabular" id="kpi-credit-twd">淨收入 80,000 元</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">盤中即時損益</span>
+            <span class="kpi-value tabular" id="kpi-pnl">-20.0 點</span>
+            <span class="kpi-sub tabular" id="kpi-pnl-twd">-1,000 元</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">組合總 Delta</span>
+            <span class="kpi-value tabular" id="kpi-delta">+0.481</span>
+            <span class="kpi-sub">方向暴露</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">組合總 Gamma</span>
+            <span class="kpi-value tabular" id="kpi-gamma">-9.96e-5</span>
+            <span class="kpi-sub">曲率加速</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">組合總 Theta</span>
+            <span class="kpi-value tabular" id="kpi-theta">+38.5</span>
+            <span class="kpi-sub tabular" id="kpi-theta-hour">+2.03 / 小時</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">組合總 Vega</span>
+            <span class="kpi-value tabular" id="kpi-vega">-44.52</span>
+            <span class="kpi-sub">每 1% IV</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel chart-panel" aria-labelledby="pnl-chart-title">
+        <div class="chart-header">
+          <div class="chart-title-block">
+            <h2 id="pnl-chart-title">即時損益曲線</h2>
+            <span class="chart-readout tabular" id="pnl-readout">目前價位 39,640 · T+0 -20.0 點 · 到期 -60.0 點</span>
+          </div>
+
+          <div class="chart-tools">
+            <button type="button" id="unpin-btn" class="btn-secondary" hidden>解除鎖定</button>
+            <div class="segmented" role="radiogroup" aria-label="價格檢視範圍">
+              <button type="button" role="radio" aria-checked="false" data-range="0.06">±6%</button>
+              <button type="button" role="radio" aria-checked="true" data-range="0.08">±8%</button>
+              <button type="button" role="radio" aria-checked="false" data-range="0.12">±12%</button>
+              <button type="button" role="radio" aria-checked="false" data-range="0.18">±18%</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="chart-legend" aria-hidden="true">
+          <span class="legend-item"><i class="swatch swatch-t0"></i>盤中即時損益 (T+0)</span>
+          <span class="legend-item"><i class="swatch swatch-exp"></i>到期結算損益</span>
+          <span class="legend-item"><i class="swatch swatch-spot"></i>目前期貨價</span>
+          <span class="legend-item" id="pin-legend" hidden><i class="swatch swatch-pin"></i>鎖定試算價</span>
+        </div>
+
+        <div class="canvas-wrap canvas-wrap-main">
+          <canvas id="chart-pnl" role="img" aria-label="即時盤中損益曲線與到期結算折線"></canvas>
+        </div>
+      </section>
+
+      <section class="greeks-grid" aria-label="Greeks 敏感度曲線">
+        <article class="panel chart-panel">
+          <div class="greek-header">
+            <div class="greek-title-group">
+              <h3>Delta</h3>
+              <span class="panel-hint">方向暴露</span>
+            </div>
+            <span class="greek-readout tabular" id="readout-delta">+0.481</span>
+          </div>
+          <div class="canvas-wrap canvas-wrap-greek">
+            <canvas id="chart-delta" role="img" aria-label="Delta 方向暴露曲線"></canvas>
+          </div>
+        </article>
+
+        <article class="panel chart-panel">
+          <div class="greek-header">
+            <div class="greek-title-group">
+              <h3>Gamma</h3>
+              <span class="panel-hint">曲率加速</span>
+            </div>
+            <span class="greek-readout tabular" id="readout-gamma">-9.96e-5</span>
+          </div>
+          <div class="canvas-wrap canvas-wrap-greek">
+            <canvas id="chart-gamma" role="img" aria-label="Gamma 曲率加速曲線"></canvas>
+          </div>
+        </article>
+
+        <article class="panel chart-panel">
+          <div class="greek-header">
+            <div class="greek-title-group">
+              <h3>Theta</h3>
+              <span class="panel-hint">每日時間價值</span>
+            </div>
+            <span class="greek-readout tabular" id="readout-theta">+38.5</span>
+          </div>
+          <div class="canvas-wrap canvas-wrap-greek">
+            <canvas id="chart-theta" role="img" aria-label="Theta 每日時間價值曲線"></canvas>
+          </div>
+        </article>
+
+        <article class="panel chart-panel">
+          <div class="greek-header">
+            <div class="greek-title-group">
+              <h3>Vega</h3>
+              <span class="panel-hint">每 1% IV 敏感度</span>
+            </div>
+            <span class="greek-readout tabular" id="readout-vega">-44.52</span>
+          </div>
+          <div class="canvas-wrap canvas-wrap-greek">
+            <canvas id="chart-vega" role="img" aria-label="Vega 波動率敏感度曲線"></canvas>
+          </div>
+        </article>
+      </section>
+
+      <section class="panel" aria-labelledby="matrix-title">
+        <div class="panel-header">
+          <div class="matrix-title-block">
+            <h2 id="matrix-title">圖表準確數值</h2>
+            <span class="panel-hint" id="matrix-caption">點選任意價格列可同步鎖定上方圖表十字線</span>
+          </div>
+          <button type="button" id="copy-csv" class="btn-secondary">複製 CSV</button>
+        </div>
+
+        <div class="matrix-scroll" tabindex="0" aria-label="損益與 Greeks 精確數值表">
+          <table class="data-table matrix-table">
+            <thead>
+              <tr>
+                <th scope="col" class="sticky-col">台指價格</th>
+                <th scope="col" class="num">距現價</th>
+                <th scope="col" class="num">即時損益 (點)</th>
+                <th scope="col" class="num">即時損益 (元)</th>
+                <th scope="col" class="num">結算損益 (點)</th>
+                <th scope="col" class="num">Delta</th>
+                <th scope="col" class="num">Gamma</th>
+                <th scope="col" class="num">Theta (日 / 時)</th>
+                <th scope="col" class="num">Vega</th>
+              </tr>
+            </thead>
+            <tbody id="matrix-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
 </html>

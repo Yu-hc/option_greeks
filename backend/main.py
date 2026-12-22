@@ -4,6 +4,7 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 
 import shioaji as sj
@@ -195,14 +196,19 @@ def subscribe_frontend_legs(contracts: list[dict]):
     if new_contract_objs:
         try:
             snaps = api.snapshots([item[2] for item in new_contract_objs])
+            updates = {}
             for (ui_key, code, _), snap in zip(new_contract_objs, snaps):
                 buy = float(getattr(snap, "buy_price", 0) or 0)
                 sell = float(getattr(snap, "sell_price", 0) or 0)
                 close = float(getattr(snap, "close", 0) or 0)
                 if buy > 0 and sell > 0:
-                    market_state["quotes"][ui_key] = round((buy + sell) / 2.0, 2)
+                    updates[ui_key] = round((buy + sell) / 2.0, 2)
                 elif close > 0:
-                    market_state["quotes"][ui_key] = close
+                    updates[ui_key] = close
+            if updates:
+                with state_lock:
+                    market_state["quotes"].update(updates)
+                    mark_dirty()
         except Exception as e:
             print(f"Snapshot 查詢失敗: {e}")
 
@@ -231,14 +237,25 @@ async def lifespan(app: FastAPI):
     txf_contract = api.contracts.get("TXFR1")
     if txf_contract:
         try:
-            snaps = api.snapshots([txf_contract])
-            if snaps and getattr(snaps[0], "close", 0):
-                with state_lock:
-                    market_state["spot"] = float(snaps[0].close)
-        except Exception:
-            pass
-        api.subscribe(txf_contract, quote_type=sj.QuoteType.Tick)  # type: ignore
-        print(f"已訂閱近月台指期: TXFR1 (target={txf_target_code})")
+            snapshots = api.snapshots([txf_contract])  # type: ignore
+            if snapshots:
+                snap = snapshots[0]
+                sec, nsec = divmod(snap.ts, 1_000_000_000)
+                snap_dt = datetime.fromtimestamp(sec, tz=UTC).replace(
+                    microsecond=nsec // 1000, tzinfo=None
+                )
+                print(
+                    f"{snap_dt} | {snap.code} | 成交價: {snap.close} | 單量: {snap.volume} | 總量: {snap.total_volume}",
+                    flush=True,
+                )
+                if snap.close and float(snap.close) > 0:
+                    with state_lock:
+                        market_state["spot"] = float(snap.close)
+                        mark_dirty()
+        except Exception as e:
+            print(f"TXFR1 Snapshot 查詢失敗: {e}", flush=True)
+        api.subscribe(contract=txf_contract, quote_type=sj.QuoteType.Tick)  # type: ignore
+        print(f"已訂閱近月台指期: TXFR1 (target={txf_target_code})", flush=True)
 
     # 啟動背景推播協程 (不會阻塞 FastAPI 啟動)
     broadcaster_task = asyncio.create_task(broadcast_loop())
@@ -255,7 +272,8 @@ async def lifespan(app: FastAPI):
         with suppress(Exception):
             api.logout()
 
-# abc 
+
+# abc
 app = FastAPI(title="TXO Intraday Shioaji Server", lifespan=lifespan)
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -267,13 +285,25 @@ def serve_index():
     return FileResponse(str(FRONTEND_DIR / "index.html"))
 
 
+def get_market_snapshot() -> dict:
+    with state_lock:
+        return {
+            "spot": market_state["spot"],
+            "delivery_month": market_state["delivery_month"],
+            "delivery_date": market_state["delivery_date"],
+            "strikes": list(market_state["strikes"]),
+            "quotes": dict(market_state["quotes"]),
+            "ts": time.time(),
+        }
+
+
 @app.websocket("/ws/quotes")
 async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     print("前端網頁已成功連線 WebSocket！")
     try:
-        # 連線時先發送目前已知的最新期貨價與報價
-        await websocket.send_text(json.dumps(market_state))
+        # 連線時立即發送啟動時抓到的最新期貨價與報價
+        await websocket.send_text(json.dumps(get_market_snapshot()))
 
         while True:
             data = await websocket.receive_text()
@@ -282,7 +312,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 contracts = msg.get("contracts", [])
                 print(f"收到前端訂閱合約: {contracts}")
                 await asyncio.to_thread(subscribe_frontend_legs, contracts)
-                await websocket.send_text(json.dumps(market_state))
+                await websocket.send_text(json.dumps(get_market_snapshot()))
 
     except WebSocketDisconnect:
         manager.disconnect(websocket)

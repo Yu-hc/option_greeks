@@ -162,7 +162,7 @@ function addLeg() {
         type: "P",
         dir: "S",
         strike: atm,
-        entryPremium: 150, // 建倉成交成本
+        entryPremium: 0, // 建倉成交成本
         livePrice: 150, // 盤中 API 即時報價
         qty: 1,
         iv: null,
@@ -651,28 +651,30 @@ function updateCostReturn() {
     el.style.color = pct >= 0 ? "#16a34a" : "#dc2626";
 }
 
+// TODO: delete this 
 // ─── WebSocket & 盤中即時報價處理 ──────────────────────────────────────────────
-function setBadge(state, text) {
-    const b = document.getElementById("connBadge");
-    b.className = `conn-badge ${state}`;
-    b.textContent = text;
-}
-
+// function setBadge(state, text) {
+//     const b = document.getElementById("connBadge");
+//     b.className = `conn-badge ${state}`;
+//     b.textContent = text;
+// }
+// FIXME : delete commen
 function toggleWebSocket() {
-    if (wsConn) {
-        wsConn.close();
-        wsConn = null;
-        setBadge("offline", "離線手動");
-        document.getElementById("btnWsToggle").textContent = "連線";
-        return;
-    }
-    const url = document.getElementById("wsUrl").value.trim();
+    // if (wsConn) {
+    //     wsConn.close();
+    //     wsConn = null;
+    //     setBadge("offline", "離線手動");
+    //     document.getElementById("btnWsToggle").textContent = "連線";
+    //     return;
+    // }
+    // const url = document.getElementById("wsUrl").value.trim();
+    const url = "ws://127.0.0.1:8000/ws/quotes";
     try {
         wsConn = new WebSocket(url);
         wsConn.onopen = () => {
-            stopSimFeed();
-            setBadge("live", "API 已連線");
-            document.getElementById("btnWsToggle").textContent = "斷線";
+            // stopSimFeed();
+            // setBadge("live", "API 已連線");
+            // document.getElementById("btnWsToggle").textContent = "斷線";
             sendSubscriptionToWS();
         };
         wsConn.onmessage = (evt) => {
@@ -688,8 +690,8 @@ function toggleWebSocket() {
         };
         wsConn.onclose = () => {
             wsConn = null;
-            setBadge("offline", "離線手動");
-            document.getElementById("btnWsToggle").textContent = "連線";
+            // setBadge("offline", "離線手動");
+            // document.getElementById("btnWsToggle").textContent = "連線";
         };
     } catch (err) {
         alert("WebSocket URL 格式錯誤");
@@ -720,6 +722,8 @@ function scheduleTickRender(payload) {
 }
 
 function applyIncomingTick(payload) {
+    console.log("hello")
+    console.log(payload)
     if (payload.strikes && payload.strikes.length > 0) {
         apiStrikes = payload.strikes;
     }
@@ -773,60 +777,61 @@ function applyIncomingTick(payload) {
     updateCharts();
 }
 
+// TODO : delete this
 // 內建盤中即時模擬器（無須開啟 Python 即可展示即時跳動與反推 IV）
-function toggleSimFeed() {
-    if (simTimer) {
-        stopSimFeed();
-        setBadge("offline", "離線手動");
-    } else {
-        if (wsConn) wsConn.close();
-        setBadge("sim", "盤中模擬中");
-        const btn = document.getElementById("btnSimToggle");
-        btn.classList.add("active");
-        btn.textContent = "⏹ 停止盤中模擬報價";
+// function toggleSimFeed() {
+//     if (simTimer) {
+//         stopSimFeed();
+//         setBadge("offline", "離線手動");
+//     } else {
+//         if (wsConn) wsConn.close();
+//         setBadge("sim", "盤中模擬中");
+//         const btn = document.getElementById("btnSimToggle");
+//         btn.classList.add("active");
+//         btn.textContent = "⏹ 停止盤中模擬報價";
 
-        simTimer = setInterval(() => {
-            const curSpot = getSpot();
-            const shock = Math.round((Math.random() - 0.495) * 30);
-            const nextSpot = curSpot + shock;
-            const { T } = getExactTimeParams();
+//         simTimer = setInterval(() => {
+//             const curSpot = getSpot();
+//             const shock = Math.round((Math.random() - 0.495) * 30);
+//             const nextSpot = curSpot + shock;
+//             const { T } = getExactTimeParams();
 
-            const quotes = {};
-            legs.forEach((l) => {
-                const baseIv = l.iv || 0.35;
-                // 模擬盤中波動率微幅跳動 + 標的移動帶動的權利金變化
-                const noisyIv = Math.max(
-                    0.05,
-                    baseIv + (Math.random() - 0.5) * 0.004,
-                );
-                const newTheo = bsPrice(
-                    nextSpot,
-                    l.strike,
-                    T,
-                    RISK_FREE,
-                    noisyIv,
-                    l.type === "C",
-                );
-                quotes[`${l.type}_${l.strike}`] = Math.max(
-                    1,
-                    Math.round(newTheo * 2) / 2,
-                );
-            });
+//             const quotes = {};
+//             legs.forEach((l) => {
+//                 const baseIv = l.iv || 0.35;
+//                 // 模擬盤中波動率微幅跳動 + 標的移動帶動的權利金變化
+//                 const noisyIv = Math.max(
+//                     0.05,
+//                     baseIv + (Math.random() - 0.5) * 0.004,
+//                 );
+//                 const newTheo = bsPrice(
+//                     nextSpot,
+//                     l.strike,
+//                     T,
+//                     RISK_FREE,
+//                     noisyIv,
+//                     l.type === "C",
+//                 );
+//                 quotes[`${l.type}_${l.strike}`] = Math.max(
+//                     1,
+//                     Math.round(newTheo * 2) / 2,
+//                 );
+//             });
 
-            applyIncomingTick({ spot: nextSpot, quotes });
-        }, 800);
-    }
-}
+//             applyIncomingTick({ spot: nextSpot, quotes });
+//         }, 800);
+//     }
+// }
 
-function stopSimFeed() {
-    if (simTimer) {
-        clearInterval(simTimer);
-        simTimer = null;
-    }
-    const btn = document.getElementById("btnSimToggle");
-    btn.classList.remove("active");
-    btn.textContent = "⚡ 啟動盤中模擬報價 (Demo)";
-}
+// function stopSimFeed() {
+//     if (simTimer) {
+//         clearInterval(simTimer);
+//         simTimer = null;
+//     }
+//     const btn = document.getElementById("btnSimToggle");
+//     btn.classList.remove("active");
+//     btn.textContent = "⚡ 啟動盤中模擬報價 (Demo)";
+// }
 
 // ─── Event Handlers ───────────────────────────────────────────────────────────
 function onParamChange() {
@@ -1193,7 +1198,7 @@ function applyStrategy(skipConfirm = false) {
 // ─── Init (預設載入委託人要求的 SP 49000 + BP 48000 組合) ─────────────────────
 document.addEventListener("DOMContentLoaded", () => {
     initCharts();
-    document.getElementById("strategySelect").value = "bull_call_spread"; // 或任一相對 ATM 的策略
+    // document.getElementById("strategySelect").value = "bull_call_spread"; // 或任一相對 ATM 的策略
     onStrategySelect();
     toggleWebSocket();
 
