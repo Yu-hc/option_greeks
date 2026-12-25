@@ -4,19 +4,33 @@
   /* =====================================================================
    * 1. Configuration & State
    * ===================================================================== */
+  const WS_URL = 'ws://127.0.0.1:8000/ws/quotes';
   const MAX_TICKS = 60;
   const TRADING_DAYS_PER_YEAR = 252;
   const TRADING_HOURS_PER_DAY = 19; // 台指期日盤 5 小時 + 夜盤 14 小時
   const SAMPLE_COUNT = 121;
   const DEFAULT_IV_FALLBACK = 0.35;
+  const FALLBACK_MANUAL_SPOT = 39640;
+  const FALLBACK_MANUAL_PREV_CLOSE = 39455;
 
   const state = {
-    mode: 'sim',              // 'sim' | 'manual'
+    mode: 'sim',              // 'sim' = 即時 WebSocket | 'manual' = 離線手動
     palette: 'intl',          // 'intl' | 'tw'
-    prevClose: 39455,
-    spot: 39640,
+    wsStatus: 'idle',         // 'idle' | 'connecting' | 'open' | 'error' | 'closed'
+    wsConn: null,
+    pendingPayload: null,
+    wsRafPending: false,
+    subDebounceTimer: null,
+    timeTimer: null,
+    prevClose: null,
+    spot: null,
     lastTickTime: '',
+    lastTickRawTs: null,
     settlementDate: '2027-01-20',
+    hasApiDeliveryDate: false,
+    apiStrikes: [],
+    wsQuotes: {},
+    hasInitLiveLegs: false,
     riskFreePct: 1.5,
     ivOffsetPct: 0,
     marginPoints: 1000,
@@ -25,16 +39,15 @@
     anchorSpot: 39500,        // 鎖定 X 軸中心避免每筆 Tick 抖動
     hoverPrice: null,
     pinnedPrice: null,
-    nextLegId: 2,
+    nextLegId: 1,
     legs: [],
     ticks: [],
-    simTimer: null,
     rafPending: false,
     cachedSeries: null,
     cachedMatrixRows: [],
   };
 
-  /* DOM references */
+  /* DOM references (matches new app_.js interface 1:1) */
   const dom = {
     masthead: document.getElementById('masthead'),
     spotDisplay: document.getElementById('spot-display'),
@@ -77,6 +90,10 @@
     matrixCaption: document.getElementById('matrix-caption'),
     matrixTbody: document.getElementById('matrix-tbody'),
     copyCsv: document.getElementById('copy-csv'),
+    /* Optional legacy time-basis controls if ever added back */
+    timeBasis: document.getElementById('timeBasis'),
+    exactTVal: document.getElementById('exactTVal'),
+    exactHoursVal: document.getElementById('exactHoursVal'),
     canvases: {
       pnl: document.getElementById('chart-pnl'),
       delta: document.getElementById('chart-delta'),
@@ -87,7 +104,7 @@
   };
 
   /* =====================================================================
-   * 2. Black-Scholes Pricing & Numerical Solvers
+   * 2. Black-Scholes Pricing, Continuous Time & IV Solver
    * ===================================================================== */
   const INV_SQRT_2PI = 1 / Math.sqrt(2 * Math.PI);
 
@@ -110,18 +127,61 @@
     return 0.5 * (1 + sign * erf);
   }
 
-  function getRemainingDays() {
-    const parts = state.settlementDate.split('-').map(Number);
-    if (parts.length !== 3 || parts.some(Number.isNaN)) return 29;
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const settleDate = new Date(parts[0], parts[1] - 1, parts[2]).getTime();
-    return Math.round((settleDate - todayStart) / 86400000);
+  function normalizeDeliveryDate(raw) {
+    if (!raw) return null;
+    const datePart = String(raw).trim().split(/\s+/)[0].replace(/\//g, '-');
+    const parts = datePart.split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+    const [y, m, d] = parts;
+    const pad = (v) => String(v).padStart(2, '0');
+    return `${y}-${pad(m)}-${pad(d)}`;
   }
 
-  function getTimeYears() {
-    const days = getRemainingDays();
-    return Math.max(days, 0.25) / 365;
+  /* 連續時間計算（結算日 13:30:00 到期） */
+  function getExactTimeParams() {
+    const basis = dom.timeBasis?.value === 'calendar' ? 'calendar' : 'trading';
+    const daysPerYear = basis === 'calendar' ? 365 : TRADING_DAYS_PER_YEAR;
+    const hoursPerDay = basis === 'calendar' ? 24 : TRADING_HOURS_PER_DAY;
+
+    const parts = (state.settlementDate || '').split(/[/-]/).map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+      return {
+        T: 0,
+        daysPerYear,
+        hoursPerDay,
+        remainingDaysFloat: 0,
+        calendarDaysLeft: 0,
+        totalHoursLeft: 0,
+      };
+    }
+
+    const [y, m, d] = parts;
+    const expiryTime = new Date(y, m - 1, d, 13, 30, 0).getTime();
+    const diffMs = Math.max(0, expiryTime - Date.now());
+    const totalHoursLeft = diffMs / 3600000;
+    const calendarDaysLeft = totalHoursLeft / 24;
+    const remainingDaysFloat =
+      basis === 'calendar'
+        ? calendarDaysLeft
+        : calendarDaysLeft * (TRADING_DAYS_PER_YEAR / 365);
+    const T = remainingDaysFloat / daysPerYear;
+
+    if (dom.exactTVal) dom.exactTVal.textContent = `${T.toFixed(5)} 年`;
+    if (dom.exactHoursVal) dom.exactHoursVal.textContent = totalHoursLeft.toFixed(1);
+
+    return {
+      T,
+      daysPerYear,
+      hoursPerDay,
+      remainingDaysFloat,
+      calendarDaysLeft,
+      totalHoursLeft,
+    };
+  }
+
+  function getLegT(leg, timeParams) {
+    const legDays = Math.max(0, timeParams.remainingDaysFloat + (leg.daysOffset || 0));
+    return legDays / timeParams.daysPerYear;
   }
 
   function intrinsicValue(S, K, type) {
@@ -129,7 +189,7 @@
   }
 
   function bsPrice(S, K, T, r, sigma, type) {
-    if (S <= 0 || K <= 0 || T <= 0 || sigma <= 0) {
+    if (S <= 0 || K <= 0 || T <= 1e-8 || sigma <= 0) {
       return intrinsicValue(S, K, type);
     }
     const sqrtT = Math.sqrt(T);
@@ -142,8 +202,8 @@
     return K * disc * normCDF(-d2) - S * normCDF(-d1);
   }
 
-  function bsMetrics(S, K, T, r, sigma, type) {
-    if (S <= 0 || K <= 0 || T <= 0 || sigma <= 0) {
+  function bsMetrics(S, K, T, r, sigma, type, daysPerYear = TRADING_DAYS_PER_YEAR, hoursPerDay = TRADING_HOURS_PER_DAY) {
+    if (S <= 0 || K <= 0 || T <= 1e-8 || sigma <= 0) {
       const itm = type === 'C' ? S > K : S < K;
       return {
         price: intrinsicValue(S, K, type),
@@ -176,15 +236,15 @@
 
     const gamma = pdf / (S * sigma * sqrtT);
     const vega = S * pdf * sqrtT * 0.01; // 每 1% IV 敏感度
-    const thetaDaily = thetaYear / TRADING_DAYS_PER_YEAR;
-    const thetaHourly = thetaDaily / TRADING_HOURS_PER_DAY;
+    const thetaDaily = thetaYear / daysPerYear;
+    const thetaHourly = thetaDaily / hoursPerDay;
 
     return { price, delta, gamma, thetaDaily, thetaHourly, vega };
   }
 
   /* 混合 Newton-Raphson + 二分搜尋反推隱含波動率 */
   function solveImpliedVol(targetPrice, S, K, T, r, type) {
-    if (S <= 0 || K <= 0 || T <= 0 || targetPrice <= 0) return null;
+    if (S <= 0 || K <= 0 || T <= 1e-8 || targetPrice <= 0) return null;
     const disc = Math.exp(-r * T);
     const lowerBound = type === 'C'
       ? Math.max(0, S - K * disc)
@@ -215,25 +275,29 @@
       const mid = (lo + hi) * 0.5;
       const price = bsPrice(S, K, T, r, mid, type);
       if (Math.abs(price - targetPrice) < 1e-4) return mid;
-      if (price > targetPrice) {
-        hi = mid;
-      } else {
-        lo = mid;
-      }
+      if (price > targetPrice) hi = mid;
+      else lo = mid;
     }
     return (lo + hi) * 0.5;
   }
 
   /* =====================================================================
-   * 3. Portfolio Valuation & Strategy Presets
+   * 3. Portfolio Valuation, Strike Snapping & Strategy Presets
    * ===================================================================== */
+  function snapToRealStrike(target) {
+    if (!state.apiStrikes.length) return Math.round(target / 100) * 100;
+    return state.apiStrikes.reduce((best, s) =>
+      Math.abs(s - target) < Math.abs(best - target) ? s : best
+    );
+  }
+
   function effectiveVol(leg) {
     const base = leg.baseIV != null ? leg.baseIV : DEFAULT_IV_FALLBACK;
     return Math.max(0.01, Math.min(5.0, base + state.ivOffsetPct / 100));
   }
 
   function evaluatePortfolioAt(S) {
-    const T = getTimeYears();
+    const timeParams = getExactTimeParams();
     const r = state.riskFreePct / 100;
     let netCredit = 0;
     let t0Pnl = 0;
@@ -248,10 +312,20 @@
       const qty = Math.max(0, Number(leg.qty) || 0);
       if (qty === 0) continue;
       const sign = (leg.side === 'B' ? 1 : -1) * qty;
-      const strike = Math.max(100, Number(leg.strike) || state.spot);
+      const strike = Math.max(100, Number(leg.strike) || S);
       const entry = Number(leg.entry) || 0;
       const sigma = effectiveVol(leg);
-      const m = bsMetrics(S, strike, T, r, sigma, leg.type);
+      const legT = getLegT(leg, timeParams);
+      const m = bsMetrics(
+        S,
+        strike,
+        legT,
+        r,
+        sigma,
+        leg.type,
+        timeParams.daysPerYear,
+        timeParams.hoursPerDay
+      );
       const intr = intrinsicValue(S, strike, leg.type);
 
       netCredit += sign * (-entry);
@@ -277,9 +351,32 @@
     };
   }
 
-  function createLeg({ type, side, qty, strike, entry, market }) {
-    const T = getTimeYears();
+  function recalcLegIVFromMarket(leg) {
+    if (!state.spot || leg.market <= 0) {
+      leg.baseIV = null;
+      leg.ivValid = false;
+      return;
+    }
+    const timeParams = getExactTimeParams();
+    const legT = getLegT(leg, timeParams);
     const r = state.riskFreePct / 100;
+    const iv = solveImpliedVol(leg.market, state.spot, leg.strike, legT, r, leg.type);
+    if (iv != null) {
+      leg.baseIV = iv;
+      leg.ivValid = true;
+    } else {
+      leg.baseIV = null;
+      leg.ivValid = false;
+    }
+  }
+
+  function recalcAllIVs() {
+    for (const leg of state.legs) {
+      recalcLegIVFromMarket(leg);
+    }
+  }
+
+  function createLeg({ type, side, qty, strike, entry, market, autoFillEntry = false }) {
     const leg = {
       id: state.nextLegId++,
       type,
@@ -288,88 +385,144 @@
       strike,
       entry,
       market,
-      baseIV: DEFAULT_IV_FALLBACK,
-      ivValid: true,
+      autoFillEntry,
+      baseIV: null,
+      ivValid: false,
     };
-    const iv = solveImpliedVol(market, state.spot, strike, T, r, type);
-    if (iv != null) {
-      leg.baseIV = iv;
-      leg.ivValid = true;
-    } else {
-      leg.ivValid = false;
-    }
+    recalcLegIVFromMarket(leg);
     return leg;
   }
 
-  function buildStrategyLegs(presetKey) {
+  /* 同時相容新介面 (app_.js) 與舊版 (app.js) 的策略鍵名 */
+  const STRATEGY_DEFS = {
+    'short-put': [
+      { type: 'P', side: 'S', offset: 0, sigma: 0.35, slip: -20 },
+    ],
+    'bull-put': [
+      { type: 'P', side: 'S', offset: 0, sigma: 0.34, slip: -20 },
+      { type: 'P', side: 'B', offset: -1000, sigma: 0.36, slip: 10 },
+    ],
+    'bear-call': [
+      { type: 'C', side: 'S', offset: 0, sigma: 0.33, slip: -15 },
+      { type: 'C', side: 'B', offset: 1000, sigma: 0.35, slip: 10 },
+    ],
+    'short-straddle': [
+      { type: 'C', side: 'S', offset: 0, sigma: 0.34, slip: 25 },
+      { type: 'P', side: 'S', offset: 0, sigma: 0.35, slip: -15 },
+    ],
+    'short-strangle': [
+      { type: 'C', side: 'S', offset: 1200, sigma: 0.33, slip: 20 },
+      { type: 'P', side: 'S', offset: -1200, sigma: 0.36, slip: 15 },
+    ],
+    'iron-condor': [
+      { type: 'P', side: 'B', offset: -2000, sigma: 0.39, slip: 5 },
+      { type: 'P', side: 'S', offset: -1000, sigma: 0.36, slip: -15 },
+      { type: 'C', side: 'S', offset: 1000, sigma: 0.33, slip: -10 },
+      { type: 'C', side: 'B', offset: 2000, sigma: 0.35, slip: 5 },
+    ],
+    /* Legacy app.js strategy keys */
+    bull_put_49000_48000: [
+      { type: 'P', side: 'S', fixedStrike: 36000, sigma: 0.34, slip: 0 },
+      { type: 'P', side: 'B', fixedStrike: 35000, sigma: 0.36, slip: 0 },
+    ],
+    bull_call_spread: [
+      { type: 'C', side: 'B', offset: -300, sigma: 0.34, slip: 0 },
+      { type: 'C', side: 'S', offset: 300, sigma: 0.33, slip: 0 },
+    ],
+    bear_put_spread: [
+      { type: 'P', side: 'B', offset: 300, sigma: 0.35, slip: 0 },
+      { type: 'P', side: 'S', offset: -300, sigma: 0.36, slip: 0 },
+    ],
+    long_straddle: [
+      { type: 'C', side: 'B', offset: 0, sigma: 0.34, slip: 0 },
+      { type: 'P', side: 'B', offset: 0, sigma: 0.35, slip: 0 },
+    ],
+    short_straddle: [
+      { type: 'C', side: 'S', offset: 0, sigma: 0.34, slip: 0 },
+      { type: 'P', side: 'S', offset: 0, sigma: 0.35, slip: 0 },
+    ],
+    long_strangle: [
+      { type: 'C', side: 'B', offset: 400, sigma: 0.33, slip: 0 },
+      { type: 'P', side: 'B', offset: -400, sigma: 0.36, slip: 0 },
+    ],
+    short_strangle: [
+      { type: 'C', side: 'S', offset: 400, sigma: 0.33, slip: 0 },
+      { type: 'P', side: 'S', offset: -400, sigma: 0.36, slip: 0 },
+    ],
+    calendar_spread: [
+      { type: 'C', side: 'S', offset: 0, sigma: 0.34, slip: 0 },
+      { type: 'C', side: 'B', offset: 0, sigma: 0.34, slip: 0 },
+    ],
+    iron_condor: [
+      { type: 'P', side: 'B', offset: -1000, sigma: 0.37, slip: 0 },
+      { type: 'P', side: 'S', offset: -500, sigma: 0.35, slip: 0 },
+      { type: 'C', side: 'S', offset: 500, sigma: 0.33, slip: 0 },
+      { type: 'C', side: 'B', offset: 1000, sigma: 0.35, slip: 0 },
+    ],
+    iron_butterfly: [
+      { type: 'P', side: 'B', offset: -600, sigma: 0.37, slip: 0 },
+      { type: 'P', side: 'S', offset: 0, sigma: 0.35, slip: 0 },
+      { type: 'C', side: 'S', offset: 0, sigma: 0.34, slip: 0 },
+      { type: 'C', side: 'B', offset: 600, sigma: 0.35, slip: 0 },
+    ],
+  };
+
+  function buildStrategyLegs(presetKey, fromLive = false) {
+    const def = STRATEGY_DEFS[presetKey];
+    if (!def || !state.spot) return [];
+
     const atm = Math.round(state.spot / 100) * 100;
-    const T = getTimeYears();
+    const { T } = getExactTimeParams();
     const r = state.riskFreePct / 100;
 
-    const priced = (type, side, qty, strike, sigma, slip = 0) => {
-      const mkt = Math.max(1, Math.round(bsPrice(state.spot, strike, T, r, sigma, type) * 2) / 2);
-      const ent = Math.max(1, Math.round((mkt + slip) * 2) / 2);
-      return createLeg({ type, side, qty, strike, entry: ent, market: mkt });
-    };
+    return def.map((tpl) => {
+      const rawStrike = tpl.fixedStrike != null ? tpl.fixedStrike : atm + (tpl.offset || 0);
+      const strike = snapToRealStrike(rawStrike);
 
-    switch (presetKey) {
-      case 'short-put':
-        return [createLeg({ type: 'P', side: 'S', qty: 1, strike: 39700, entry: 1600.0, market: 1620.0 })];
-      case 'bull-put':
-        return [
-          priced('P', 'S', 1, atm, 0.34, -20),
-          priced('P', 'B', 1, atm - 1000, 0.36, 10),
-        ];
-      case 'bear-call':
-        return [
-          priced('C', 'S', 1, atm, 0.33, -15),
-          priced('C', 'B', 1, atm + 1000, 0.35, 10),
-        ];
-      case 'short-straddle':
-        return [
-          priced('C', 'S', 1, atm, 0.34, 25),
-          priced('P', 'S', 1, atm, 0.35, -15),
-        ];
-      case 'short-strangle':
-        return [
-          priced('C', 'S', 1, atm + 1200, 0.33, 20),
-          priced('P', 'S', 1, atm - 1200, 0.36, 15),
-        ];
-      case 'iron-condor':
-        return [
-          priced('P', 'B', 1, atm - 2000, 0.39, 5),
-          priced('P', 'S', 1, atm - 1000, 0.36, -15),
-          priced('C', 'S', 1, atm + 1000, 0.33, -10),
-          priced('C', 'B', 1, atm + 2000, 0.35, 5),
-        ];
-      default:
-        return [];
-    }
-  }
+      if (fromLive) {
+        const cached = state.wsQuotes[`${tpl.type}_${strike}`];
+        if (cached != null && Number.isFinite(Number(cached))) {
+          const price = Number(cached);
+          return createLeg({
+            type: tpl.type,
+            side: tpl.side,
+            qty: 1,
+            strike,
+            entry: price,
+            market: price,
+            autoFillEntry: false,
+          });
+        }
+        return createLeg({
+          type: tpl.type,
+          side: tpl.side,
+          qty: 1,
+          strike,
+          entry: 0,
+          market: 0,
+          autoFillEntry: true,
+        });
+      }
 
-  function recalcLegMarketFromIV(leg) {
-    const T = getTimeYears();
-    const r = state.riskFreePct / 100;
-    const sigma = leg.baseIV != null ? leg.baseIV : DEFAULT_IV_FALLBACK;
-    const price = bsPrice(state.spot, leg.strike, T, r, sigma, leg.type);
-    leg.market = Math.max(0.5, Math.round(price * 2) / 2);
-  }
-
-  function recalcLegIVFromMarket(leg) {
-    const T = getTimeYears();
-    const r = state.riskFreePct / 100;
-    const iv = solveImpliedVol(leg.market, state.spot, leg.strike, T, r, leg.type);
-    if (iv != null) {
-      leg.baseIV = iv;
-      leg.ivValid = true;
-    } else {
-      leg.ivValid = false;
-    }
+      const mkt = Math.max(
+        1,
+        Math.round(bsPrice(state.spot, strike, T, r, tpl.sigma || DEFAULT_IV_FALLBACK, tpl.type) * 2) / 2
+      );
+      const ent = Math.max(1, Math.round((mkt + (tpl.slip || 0)) * 2) / 2);
+      return createLeg({
+        type: tpl.type,
+        side: tpl.side,
+        qty: 1,
+        strike,
+        entry: ent,
+        market: mkt,
+        autoFillEntry: false,
+      });
+    });
   }
 
   /* =====================================================================
-   * 4. Formatting & Tick Feed Simulation
-   *   （如需串接真實行情 API / WebSocket，替換此區塊即可）
+   * 4. Formatting & Real-Time WebSocket Feed (from old app.js)
    * ===================================================================== */
   function fmtInt(n) {
     return Math.round(n).toLocaleString('en-US');
@@ -403,95 +556,267 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
   }
 
+  function fmtPayloadTime(ts) {
+    if (ts == null) return fmtTimeFromDate(new Date());
+    const num = Number(ts);
+    if (!Number.isFinite(num)) return String(ts);
+    const ms = num < 1e12 ? num * 1000 : num;
+    return fmtTimeFromDate(new Date(ms));
+  }
+
   function pnlClass(v) {
     if (v > 0.005) return 'is-profit';
     if (v < -0.005) return 'is-loss';
     return 'is-flat';
   }
 
-  function seedInitialTicks() {
-    const now = new Date();
-    let price = state.spot;
-    let totalVol = 48250;
-    const history = [];
-
-    for (let i = MAX_TICKS - 1; i >= 0; i--) {
-      const ts = new Date(now.getTime() - i * 1200);
-      const step = i === 0 ? 0 : (Math.floor(Math.random() * 5) - 2) * 5;
-      const prev = price;
-      if (i > 0) price = Math.max(20000, price - step);
-      const vol = 1 + Math.floor(Math.random() * 14);
-      totalVol -= vol;
-      history.push({
-        time: fmtTimeFromDate(ts),
-        price: prev,
-        delta: step,
-        vol,
-        totalVol: Math.max(1000, totalVol),
-      });
+  function getLegIvLabel(leg) {
+    if (leg.market <= 0) return '等待報價';
+    if (leg.ivValid && leg.baseIV != null) {
+      return `反推 IV ${fmtNum(effectiveVol(leg) * 100, 1)}%`;
     }
-
-    history.reverse();
-    let cumulative = 47800;
-    for (let i = history.length - 1; i >= 0; i--) {
-      cumulative += history[i].vol;
-      history[i].totalVol = cumulative;
-    }
-    history[0].price = state.spot;
-    state.ticks = history;
-    state.lastTickTime = history[0].time;
+    return 'IV 無法反推';
   }
 
-  function pushSimulatedTick() {
-    const rand = Math.random();
-    let move = 0;
-    if (rand < 0.28) move = -5;
-    else if (rand < 0.36) move = -10;
-    else if (rand < 0.40) move = -15;
-    else if (rand < 0.68) move = 5;
-    else if (rand < 0.76) move = 10;
-    else if (rand < 0.80) move = 15;
-    else move = 0;
+  function sendSubscriptionToWS() {
+    if (state.subDebounceTimer !== null) {
+      window.clearTimeout(state.subDebounceTimer);
+      state.subDebounceTimer = null;
+    }
+    if (!state.wsConn || state.wsConn.readyState !== WebSocket.OPEN) return;
 
-    state.spot = Math.max(10000, state.spot + move);
-    const now = new Date();
-    state.lastTickTime = fmtTimeFromDate(now);
+    const seen = new Set();
+    const contracts = [];
+    for (const l of state.legs) {
+      const strike = Math.round(Number(l.strike));
+      if (!Number.isFinite(strike) || strike <= 0) continue;
+      const key = `${l.type}_${strike}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      contracts.push({ type: l.type, strike });
+    }
 
-    const vol = 1 + Math.floor(Math.random() * 18);
-    const prevTotal = state.ticks.length > 0 ? state.ticks[0].totalVol : 48000;
+    state.wsConn.send(JSON.stringify({ action: 'subscribe', contracts }));
+  }
 
-    state.ticks.unshift({
-      time: state.lastTickTime,
-      price: state.spot,
-      delta: move,
-      vol,
-      totalVol: prevTotal + vol,
+  function scheduleSubscriptionToWS() {
+    if (state.subDebounceTimer !== null) {
+      window.clearTimeout(state.subDebounceTimer);
+    }
+    state.subDebounceTimer = window.setTimeout(() => {
+      sendSubscriptionToWS();
+    }, 250);
+  }
+
+  function scheduleTickRender(payload) {
+    if (!state.pendingPayload) {
+      state.pendingPayload = {
+        ...payload,
+        quotes: payload.quotes ? { ...payload.quotes } : undefined,
+      };
+    } else {
+      const prevQuotes = state.pendingPayload.quotes || {};
+      state.pendingPayload = {
+        ...state.pendingPayload,
+        ...payload,
+        quotes: payload.quotes ? { ...prevQuotes, ...payload.quotes } : state.pendingPayload.quotes,
+      };
+    }
+
+    if (state.wsRafPending) return;
+    state.wsRafPending = true;
+
+    window.requestAnimationFrame(() => {
+      state.wsRafPending = false;
+      const next = state.pendingPayload;
+      state.pendingPayload = null;
+      if (next) applyIncomingTick(next);
     });
-    if (state.ticks.length > MAX_TICKS) state.ticks.pop();
-
-    /* 如果現價偏離軸中心超過範圍的 35%，才重新置中避免圖表一直跳動 */
-    const halfSpan = state.anchorSpot * state.priceRangePct;
-    if (Math.abs(state.spot - state.anchorSpot) > halfSpan * 0.35) {
-      state.anchorSpot = Math.round(state.spot / 500) * 500;
-    }
-
-    for (const leg of state.legs) {
-      recalcLegMarketFromIV(leg);
-    }
-
-    updateAllVisuals(true);
   }
 
-  function startSimulation() {
-    stopSimulation();
-    state.simTimer = window.setInterval(pushSimulatedTick, 1200);
+  function applyIncomingTick(payload) {
+    if (Array.isArray(payload.strikes) && payload.strikes.length > 0) {
+      state.apiStrikes = payload.strikes.map(Number).filter(Number.isFinite);
+    }
+
+    if (payload.delivery_date) {
+      const normalized = normalizeDeliveryDate(payload.delivery_date);
+      if (normalized) {
+        state.settlementDate = normalized;
+        state.hasApiDeliveryDate = true;
+      }
+    }
+
+    if (payload.quotes && typeof payload.quotes === 'object') {
+      Object.assign(state.wsQuotes, payload.quotes);
+    }
+
+    const prevSpot = state.spot;
+    const incomingSpot = payload.spot != null ? Number(payload.spot) : null;
+    const validSpot = incomingSpot != null && Number.isFinite(incomingSpot) && incomingSpot > 0;
+
+    if (validSpot) {
+      state.spot = incomingSpot;
+    }
+
+    if (payload.prev_close != null && Number.isFinite(Number(payload.prev_close))) {
+      state.prevClose = Number(payload.prev_close);
+    } else if (payload.reference != null && Number.isFinite(Number(payload.reference))) {
+      state.prevClose = Number(payload.reference);
+    } else if (state.prevClose == null && validSpot) {
+      state.prevClose = state.spot;
+    }
+
+    const tickTime = fmtPayloadTime(payload.ts);
+    const shouldPushTick =
+      validSpot &&
+      (state.ticks.length === 0 || payload.ts !== state.lastTickRawTs || state.spot !== prevSpot);
+
+    if (shouldPushTick) {
+      const move = prevSpot != null ? state.spot - prevSpot : 0;
+      const vol = payload.vol ?? payload.volume ?? null;
+      const totalVol = payload.total_vol ?? payload.totalVol ?? null;
+
+      state.ticks.unshift({
+        time: tickTime,
+        price: state.spot,
+        delta: move,
+        vol: vol != null ? Number(vol) : null,
+        totalVol: totalVol != null ? Number(totalVol) : null,
+      });
+      if (state.ticks.length > MAX_TICKS) state.ticks.pop();
+
+      state.lastTickTime = tickTime;
+      state.lastTickRawTs = payload.ts ?? null;
+    } else if (payload.ts != null) {
+      state.lastTickTime = tickTime;
+      state.lastTickRawTs = payload.ts;
+    }
+
+    if (validSpot) {
+      if (!state.hasInitLiveLegs) {
+        state.anchorSpot = Math.round(state.spot / 500) * 500;
+      } else {
+        const halfSpan = state.anchorSpot * state.priceRangePct;
+        if (Math.abs(state.spot - state.anchorSpot) > halfSpan * 0.35) {
+          state.anchorSpot = Math.round(state.spot / 500) * 500;
+        }
+      }
+    }
+
+    /* 首次收到真實現貨價後，自動依實際 ATM 與履約價清單建立預設策略並訂閱 */
+    let rebuiltLegs = false;
+    if (!state.hasInitLiveLegs && state.spot != null) {
+      state.hasInitLiveLegs = true;
+      if (state.legs.length === 0) {
+        const presetKey = dom.strategyPreset?.value || 'short-put';
+        state.legs = buildStrategyLegs(presetKey, true);
+        rebuiltLegs = true;
+      }
+      sendSubscriptionToWS();
+    }
+
+    if (payload.quotes) {
+      for (const leg of state.legs) {
+        const key = `${leg.type}_${Math.round(Number(leg.strike))}`;
+        const rawQuote = payload.quotes[key];
+        if (rawQuote != null && Number.isFinite(Number(rawQuote))) {
+          leg.market = Number(rawQuote);
+          if (leg.autoFillEntry && (!leg.entry || leg.entry === 0)) {
+            leg.entry = leg.market;
+            leg.autoFillEntry = false;
+          }
+        }
+      }
+    }
+
+    recalcAllIVs();
+    updateAllVisuals(!rebuiltLegs);
   }
 
-  function stopSimulation() {
-    if (state.simTimer !== null) {
-      window.clearInterval(state.simTimer);
-      state.simTimer = null;
+  function disconnectWebSocket() {
+    if (state.subDebounceTimer !== null) {
+      window.clearTimeout(state.subDebounceTimer);
+      state.subDebounceTimer = null;
     }
+    if (state.wsConn) {
+      const ws = state.wsConn;
+      state.wsConn = null;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+    }
+    state.wsStatus = 'closed';
+  }
+
+  function connectWebSocket() {
+    disconnectWebSocket();
+    state.wsStatus = 'connecting';
+    renderMasthead();
+
+    let ws;
+    try {
+      ws = new WebSocket(WS_URL);
+    } catch (err) {
+      console.error('WebSocket URL 初始化失敗:', err);
+      state.wsStatus = 'error';
+      renderMasthead();
+      return;
+    }
+
+    state.wsConn = ws;
+
+    ws.onopen = () => {
+      if (state.wsConn !== ws) return;
+      state.wsStatus = 'open';
+      renderMasthead();
+      sendSubscriptionToWS();
+    };
+
+    ws.onmessage = (evt) => {
+      if (state.wsConn !== ws) return;
+      try {
+        const payload = JSON.parse(evt.data);
+        scheduleTickRender(payload);
+      } catch (err) {
+        console.warn('無法解析 WebSocket 報價:', err, evt.data);
+      }
+    };
+
+    ws.onerror = (err) => {
+      if (state.wsConn !== ws) return;
+      console.warn('WebSocket 連線錯誤，請確認本地 Python 後端已啟動:', WS_URL, err);
+      state.wsStatus = 'error';
+      renderMasthead();
+    };
+
+    ws.onclose = () => {
+      if (state.wsConn !== ws) return;
+      state.wsConn = null;
+      if (state.wsStatus !== 'error') {
+        state.wsStatus = 'closed';
+      }
+      renderMasthead();
+    };
+  }
+
+  function startTimeDecayTimer() {
+    if (state.timeTimer !== null) window.clearInterval(state.timeTimer);
+    state.timeTimer = window.setInterval(() => {
+      if (state.spot != null && state.legs.length > 0) {
+        recalcAllIVs();
+        renderMasthead();
+        syncLegDisplaysInPlace();
+        renderKPIs();
+        const series = computeSeriesData();
+        renderMatrix(series);
+        scheduleChartRedraw();
+      } else {
+        renderMasthead();
+      }
+    }, 1000);
   }
 
   /* =====================================================================
@@ -520,6 +845,11 @@
   }
 
   function computeSeriesData() {
+    if (state.spot == null || state.legs.length === 0) {
+      state.cachedSeries = null;
+      return null;
+    }
+
     const center = Math.round(state.anchorSpot / 100) * 100;
     const minS = Math.max(1000, Math.round((center * (1 - state.priceRangePct)) / 100) * 100);
     const maxS = Math.round((center * (1 + state.priceRangePct)) / 100) * 100;
@@ -576,7 +906,6 @@
     ctx.font = `500 13px ${colors.fontSans}`;
     ctx.fillStyle = colors.textMuted;
 
-    /* Horizontal grid + Y labels */
     const yTicks = 4;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
@@ -593,9 +922,7 @@
       ctx.fillText(formatY(val), pad.left - 8, y);
     }
 
-    /* Vertical grid + horizontal X labels (>= 13px, zero rotation) */
     const xTicks = w < 460 ? 3 : (w < 680 ? 4 : 6);
-    ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     for (let i = 0; i <= xTicks; i++) {
       const frac = i / xTicks;
@@ -658,12 +985,18 @@
     ctx.fillStyle = colors.textMuted;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('請在左側新增至少一個選擇權腳位', w / 2, h / 2);
+    let msg = '請在左側新增至少一個選擇權腳位';
+    if (state.spot == null) {
+      msg = state.wsStatus === 'error'
+        ? '無法連線至本地 WebSocket 報價伺服器，可切回手動模式測試'
+        : '等待即時報價連線中...';
+    }
+    ctx.fillText(msg, w / 2, h / 2);
   }
 
   function drawPnlChart(series, colors) {
     const { ctx, width: w, height: h } = setupCanvas(dom.canvases.pnl);
-    if (state.legs.length === 0) {
+    if (!series || state.legs.length === 0) {
       drawEmptyNotice(ctx, w, h, colors);
       return;
     }
@@ -675,7 +1008,6 @@
 
     drawAxes(ctx, bounds, minS, maxS, pad, w, h, colors, (v) => fmtSignedInt(v));
 
-    /* Zero break-even line */
     const y0 = mapY(0, bounds, pad, h);
     ctx.save();
     ctx.beginPath();
@@ -687,7 +1019,6 @@
     ctx.stroke();
     ctx.restore();
 
-    /* Profit & Loss shaded fills under T+0 curve */
     ctx.save();
     ctx.beginPath();
     ctx.rect(pad.left, pad.top, w - pad.left - pad.right, Math.max(0, y0 - pad.top));
@@ -718,7 +1049,6 @@
     ctx.fill();
     ctx.restore();
 
-    /* Expiry dashed line */
     ctx.save();
     ctx.beginPath();
     ctx.strokeStyle = colors.textMuted;
@@ -733,7 +1063,6 @@
     ctx.stroke();
     ctx.restore();
 
-    /* T+0 primary solid curve */
     ctx.beginPath();
     ctx.strokeStyle = colors.accent;
     ctx.lineWidth = 2.4;
@@ -745,7 +1074,6 @@
     });
     ctx.stroke();
 
-    /* Current spot marker */
     if (state.spot >= minS && state.spot <= maxS) {
       const spotEval = evaluatePortfolioAt(state.spot);
       drawVerticalMarker(
@@ -759,7 +1087,6 @@
       );
     }
 
-    /* Pinned marker */
     if (state.pinnedPrice !== null && state.pinnedPrice >= minS && state.pinnedPrice <= maxS) {
       const pinEval = evaluatePortfolioAt(state.pinnedPrice);
       drawVerticalMarker(
@@ -773,7 +1100,6 @@
       );
     }
 
-    /* Synchronized hover crosshair */
     if (state.hoverPrice !== null && state.hoverPrice >= minS && state.hoverPrice <= maxS) {
       const hoverEval = evaluatePortfolioAt(state.hoverPrice);
       drawVerticalMarker(
@@ -791,7 +1117,7 @@
   function drawGreekChart(key, series, colors, lineColor, formatY, leftPad = 66) {
     const canvas = dom.canvases[key];
     const { ctx, width: w, height: h } = setupCanvas(canvas);
-    if (state.legs.length === 0) {
+    if (!series || state.legs.length === 0) {
       drawEmptyNotice(ctx, w, h, colors);
       return;
     }
@@ -803,7 +1129,6 @@
 
     drawAxes(ctx, bounds, minS, maxS, pad, w, h, colors, formatY);
 
-    /* Zero axis highlight */
     if (bounds.min < 0 && bounds.max > 0) {
       const y0 = mapY(0, bounds, pad, h);
       ctx.save();
@@ -817,7 +1142,6 @@
       ctx.restore();
     }
 
-    /* Series line */
     ctx.beginPath();
     ctx.strokeStyle = lineColor;
     ctx.lineWidth = 2.2;
@@ -830,7 +1154,6 @@
     });
     ctx.stroke();
 
-    /* Current spot marker */
     if (state.spot >= minS && state.spot <= maxS) {
       const sEval = evaluatePortfolioAt(state.spot);
       const sVal = key === 'theta' ? sEval.thetaDaily : sEval[key];
@@ -845,7 +1168,6 @@
       );
     }
 
-    /* Pinned marker */
     if (state.pinnedPrice !== null && state.pinnedPrice >= minS && state.pinnedPrice <= maxS) {
       const pEval = evaluatePortfolioAt(state.pinnedPrice);
       const pVal = key === 'theta' ? pEval.thetaDaily : pEval[key];
@@ -860,7 +1182,6 @@
       );
     }
 
-    /* Hover crosshair */
     if (state.hoverPrice !== null && state.hoverPrice >= minS && state.hoverPrice <= maxS) {
       const hEval = evaluatePortfolioAt(state.hoverPrice);
       const hVal = key === 'theta' ? hEval.thetaDaily : hEval[key];
@@ -900,6 +1221,17 @@
 
   function updateChartReadouts() {
     const targetPrice = getActiveInspectPrice();
+    if (targetPrice == null || state.legs.length === 0) {
+      dom.pnlReadout.textContent = state.spot == null ? '等待報價連線' : '尚未建立部位';
+      dom.readoutDelta.textContent = '—';
+      dom.readoutGamma.textContent = '—';
+      dom.readoutTheta.textContent = '—';
+      dom.readoutVega.textContent = '—';
+      dom.unpinBtn.hidden = state.pinnedPrice === null;
+      dom.pinLegend.hidden = state.pinnedPrice === null;
+      return;
+    }
+
     const m = evaluatePortfolioAt(targetPrice);
     const label = state.hoverPrice !== null
       ? '指標價位'
@@ -919,21 +1251,48 @@
    * 6. DOM Rendering (Masthead, Legs, Tick Stream, KPIs, Matrix)
    * ===================================================================== */
   function renderMasthead() {
-    dom.spotDisplay.textContent = fmtInt(state.spot);
-    dom.spotInput.value = String(state.spot);
+    const hasSpot = state.spot != null && Number.isFinite(state.spot);
+    dom.spotDisplay.textContent = hasSpot ? fmtInt(state.spot) : '—';
+    if (document.activeElement !== dom.spotInput) {
+      dom.spotInput.value = hasSpot ? String(state.spot) : '';
+    }
     dom.spotDisplay.hidden = state.mode === 'manual';
     dom.spotInput.hidden = state.mode !== 'manual';
 
-    const diff = state.spot - state.prevClose;
-    const pct = (diff / state.prevClose) * 100;
-    dom.spotChange.textContent = `${fmtSignedInt(diff)} (${fmtNum(pct, 2, true)}%)`;
-    dom.spotChange.className = `spot-change tabular ${pnlClass(diff)}`;
+    if (hasSpot && state.prevClose != null && state.prevClose > 0) {
+      const diff = state.spot - state.prevClose;
+      const pct = (diff / state.prevClose) * 100;
+      dom.spotChange.textContent = `${fmtSignedInt(diff)} (${fmtNum(pct, 2, true)}%)`;
+      dom.spotChange.className = `spot-change tabular ${pnlClass(diff)}`;
+    } else {
+      dom.spotChange.textContent = '—';
+      dom.spotChange.className = 'spot-change tabular is-flat';
+    }
 
-    dom.tickTime.textContent = state.lastTickTime || '09:32:18.420';
-    dom.settlementDate.value = state.settlementDate;
+    if (state.mode === 'manual') {
+      dom.tickTime.textContent = state.lastTickTime ? `${state.lastTickTime} (手動)` : '手動模式';
+    } else if (state.wsStatus === 'connecting') {
+      dom.tickTime.textContent = 'WS 連線中...';
+    } else if (state.wsStatus === 'error') {
+      dom.tickTime.textContent = 'WS 連線失敗（重試請點模式）';
+    } else if (state.wsStatus === 'closed') {
+      dom.tickTime.textContent = state.lastTickTime ? `${state.lastTickTime} (已斷線)` : 'WS 已斷線';
+    } else {
+      dom.tickTime.textContent = state.lastTickTime || 'WS 已連線，等待首筆報價...';
+    }
 
-    const days = getRemainingDays();
-    dom.daysLeft.textContent = days >= 0 ? `剩餘 ${days} 天` : '已到期';
+    if (document.activeElement !== dom.settlementDate) {
+      dom.settlementDate.value = state.settlementDate;
+    }
+
+    const { calendarDaysLeft, totalHoursLeft } = getExactTimeParams();
+    if (totalHoursLeft <= 0) {
+      dom.daysLeft.textContent = '已到期';
+    } else if (calendarDaysLeft < 2) {
+      dom.daysLeft.textContent = `剩餘 ${totalHoursLeft.toFixed(1)} 小時`;
+    } else {
+      dom.daysLeft.textContent = `剩餘 ${calendarDaysLeft.toFixed(1)} 天`;
+    }
 
     dom.modeButtons.forEach((btn) => {
       btn.setAttribute('aria-checked', btn.dataset.mode === state.mode ? 'true' : 'false');
@@ -959,9 +1318,7 @@
       row.dataset.legId = String(leg.id);
 
       const codeText = `${leg.side}${leg.type} ${fmtInt(leg.strike)}`;
-      const ivText = leg.ivValid && leg.baseIV != null
-        ? `反推 IV ${fmtNum(effectiveVol(leg) * 100, 1)}%`
-        : 'IV 無法反推';
+      const ivText = getLegIvLabel(leg);
 
       row.innerHTML = `
         <div class="leg-top">
@@ -1000,7 +1357,7 @@
           </div>
           <div class="input-group">
             <label for="leg-market-${leg.id}">盤中市價</label>
-            <input id="leg-market-${leg.id}" type="number" class="tabular" data-field="market" min="0.5" step="0.5" value="${leg.market}">
+            <input id="leg-market-${leg.id}" type="number" class="tabular" data-field="market" min="0" step="0.5" value="${leg.market}">
           </div>
         </div>
       `;
@@ -1011,28 +1368,29 @@
     dom.legsList.appendChild(fragment);
   }
 
-  /* 僅更新數值文字與未聚焦的盤中市價，避免 Tick 重繪中斷使用者輸入焦點 */
+  /* 僅更新文字與未聚焦的輸入值，避免即時 Tick 中斷使用者編輯焦點 */
   function syncLegDisplaysInPlace() {
     const activeEl = document.activeElement;
-    for (const leg of state.legs) {
+    state.legs.forEach((leg, idx) => {
       const row = dom.legsList.querySelector(`[data-leg-id="${leg.id}"]`);
-      if (!row) continue;
+      if (!row) return;
 
       const codeEl = row.querySelector('.leg-code');
       const ivEl = row.querySelector('[data-role="iv"]');
-      const idx = state.legs.indexOf(leg);
       if (codeEl) codeEl.textContent = `腳位 ${idx + 1} · ${leg.side}${leg.type} ${fmtInt(leg.strike)}`;
-      if (ivEl) {
-        ivEl.textContent = leg.ivValid && leg.baseIV != null
-          ? `反推 IV ${fmtNum(effectiveVol(leg) * 100, 1)}%`
-          : 'IV 無法反推';
-      }
+      if (ivEl) ivEl.textContent = getLegIvLabel(leg);
 
-      const marketInput = row.querySelector('[data-field="market"]');
-      if (marketInput && marketInput !== activeEl && state.mode === 'sim') {
-        marketInput.value = String(leg.market);
+      if (state.mode === 'sim') {
+        const marketInput = row.querySelector('[data-field="market"]');
+        if (marketInput && marketInput !== activeEl) {
+          marketInput.value = String(leg.market);
+        }
+        const entryInput = row.querySelector('[data-field="entry"]');
+        if (entryInput && entryInput !== activeEl && !leg.autoFillEntry) {
+          entryInput.value = String(leg.entry);
+        }
       }
-    }
+    });
   }
 
   function renderTicks() {
@@ -1042,13 +1400,16 @@
       if (idx === 0) tr.className = 'is-latest';
       tr.dataset.price = String(tick.price);
       const cls = tick.delta > 0 ? 'is-profit' : (tick.delta < 0 ? 'is-loss' : '');
-      const deltaStr = tick.delta > 0 ? `+${tick.delta}` : String(tick.delta);
+      const deltaStr = tick.delta > 0 ? `+${fmtInt(tick.delta)}` : fmtInt(tick.delta);
+      const volStr = tick.vol != null ? fmtInt(tick.vol) : '—';
+      const totalStr = tick.totalVol != null ? fmtInt(tick.totalVol) : '—';
+
       tr.innerHTML = `
         <td class="tabular">${tick.time}</td>
         <td class="num">${fmtInt(tick.price)}</td>
         <td class="num ${cls}">${deltaStr}</td>
-        <td class="num">${fmtInt(tick.vol)}</td>
-        <td class="num">${fmtInt(tick.totalVol)}</td>
+        <td class="num">${volStr}</td>
+        <td class="num">${totalStr}</td>
       `;
       fragment.appendChild(tr);
     });
@@ -1057,7 +1418,25 @@
   }
 
   function renderKPIs() {
-    /* 盤中即時損益優先採用實際盤中市價減建倉成本，與圖表 T+0 在 IV 偏移 0% 時完全對齊 */
+    dom.ivOffsetValue.textContent = `${fmtNum(state.ivOffsetPct, 1, true)}%`;
+
+    if (state.legs.length === 0 || state.spot == null) {
+      dom.kpiCredit.textContent = '—';
+      dom.kpiCredit.className = 'kpi-value tabular is-flat';
+      dom.kpiCreditTwd.textContent = '—';
+      dom.kpiPnl.textContent = '—';
+      dom.kpiPnl.className = 'kpi-value tabular is-flat';
+      dom.kpiPnlTwd.textContent = '—';
+      dom.kpiDelta.textContent = '—';
+      dom.kpiGamma.textContent = '—';
+      dom.kpiTheta.textContent = '—';
+      dom.kpiThetaHour.textContent = '—';
+      dom.kpiVega.textContent = '—';
+      dom.marginRoi.textContent = '—';
+      dom.marginRoi.className = 'roi-value tabular is-flat';
+      return;
+    }
+
     let livePnlPts = 0;
     let netCreditPts = 0;
     for (const leg of state.legs) {
@@ -1091,8 +1470,6 @@
     const roi = (displayPnl / margin) * 100;
     dom.marginRoi.textContent = `${fmtNum(roi, 2, true)}%`;
     dom.marginRoi.className = `roi-value tabular ${pnlClass(roi)}`;
-
-    dom.ivOffsetValue.textContent = `${fmtNum(state.ivOffsetPct, 1, true)}%`;
   }
 
   function buildMatrixPrices(minS, maxS) {
@@ -1103,14 +1480,19 @@
     for (let p = start; p <= maxS; p += niceStep) {
       priceSet.add(p);
     }
-    priceSet.add(Math.round(state.spot));
-    if (state.pinnedPrice !== null) {
-      priceSet.add(Math.round(state.pinnedPrice));
-    }
+    if (state.spot != null) priceSet.add(Math.round(state.spot));
+    if (state.pinnedPrice !== null) priceSet.add(Math.round(state.pinnedPrice));
     return Array.from(priceSet).sort((a, b) => a - b);
   }
 
   function renderMatrix(series) {
+    if (!series || state.spot == null || state.legs.length === 0) {
+      state.cachedMatrixRows = [];
+      dom.matrixCaption.textContent = state.spot == null ? '等待報價資料' : '尚未建立部位';
+      dom.matrixTbody.innerHTML = '';
+      return;
+    }
+
     const prices = buildMatrixPrices(series.minS, series.maxS);
     const rows = prices.map((p) => evaluatePortfolioAt(p));
     state.cachedMatrixRows = rows;
@@ -1205,6 +1587,7 @@
   }
 
   function exportMatrixCsv() {
+    if (!state.cachedMatrixRows.length || state.spot == null) return;
     const headers = [
       '台指價格',
       '距現價(%)',
@@ -1279,18 +1662,33 @@
       }
     });
 
-    /* Mode switch (sim / manual) */
+    /* Mode switch: 'sim' = 即時 WebSocket, 'manual' = 離線手動 */
     dom.modeButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextMode = btn.dataset.mode;
-        if (nextMode === state.mode) return;
-        state.mode = nextMode;
-        if (state.mode === 'sim') {
-          startSimulation();
-        } else {
-          stopSimulation();
+        if (nextMode === 'sim') {
+          state.mode = 'sim';
+          if (!state.wsConn || state.wsConn.readyState > WebSocket.OPEN) {
+            connectWebSocket();
+          } else {
+            renderMasthead();
+          }
+          return;
         }
-        renderMasthead();
+
+        state.mode = 'manual';
+        disconnectWebSocket();
+        if (state.spot == null) {
+          state.spot = FALLBACK_MANUAL_SPOT;
+          state.prevClose = FALLBACK_MANUAL_PREV_CLOSE;
+          state.anchorSpot = Math.round(state.spot / 500) * 500;
+        }
+        if (state.legs.length === 0) {
+          state.legs = buildStrategyLegs(dom.strategyPreset?.value || 'short-put', false);
+          updateAllVisuals(false);
+          return;
+        }
+        updateAllVisuals(true);
       });
     });
 
@@ -1311,7 +1709,9 @@
     dom.rangeButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
         state.priceRangePct = Number(btn.dataset.range);
-        state.anchorSpot = Math.round(state.spot / 500) * 500;
+        if (state.spot != null) {
+          state.anchorSpot = Math.round(state.spot / 500) * 500;
+        }
         updateAllVisuals(true);
       });
     });
@@ -1321,47 +1721,89 @@
       const val = Number(dom.spotInput.value);
       if (!Number.isFinite(val) || val < 1000) return;
       state.spot = Math.round(val);
+      if (state.prevClose == null) state.prevClose = state.spot;
       state.anchorSpot = Math.round(state.spot / 500) * 500;
-      for (const leg of state.legs) recalcLegIVFromMarket(leg);
+      recalcAllIVs();
       updateAllVisuals(true);
     });
 
     /* Settlement date */
     dom.settlementDate.addEventListener('change', () => {
-      if (!dom.settlementDate.value) return;
-      state.settlementDate = dom.settlementDate.value;
-      for (const leg of state.legs) recalcLegIVFromMarket(leg);
+      const normalized = normalizeDeliveryDate(dom.settlementDate.value);
+      if (!normalized) return;
+      state.settlementDate = normalized;
+      recalcAllIVs();
       updateAllVisuals(true);
     });
+
+    if (dom.timeBasis) {
+      dom.timeBasis.addEventListener('change', () => {
+        recalcAllIVs();
+        updateAllVisuals(true);
+      });
+    }
 
     /* Strategy preset */
     dom.applyPreset.addEventListener('click', () => {
       const key = dom.strategyPreset.value;
       if (!key) return;
-      state.legs = buildStrategyLegs(key);
+      if (state.spot == null) {
+        if (state.mode === 'sim') return;
+        state.spot = FALLBACK_MANUAL_SPOT;
+        state.prevClose = FALLBACK_MANUAL_PREV_CLOSE;
+      }
+      state.legs = buildStrategyLegs(key, state.mode === 'sim');
       state.pinnedPrice = null;
       state.anchorSpot = Math.round(state.spot / 500) * 500;
       updateAllVisuals(false);
+      if (state.mode === 'sim') sendSubscriptionToWS();
     });
 
     /* Add leg */
     dom.addLeg.addEventListener('click', () => {
-      const atm = Math.round(state.spot / 100) * 100;
-      const T = getTimeYears();
+      if (state.spot == null && state.mode === 'manual') {
+        state.spot = FALLBACK_MANUAL_SPOT;
+        state.prevClose = FALLBACK_MANUAL_PREV_CLOSE;
+        state.anchorSpot = Math.round(state.spot / 500) * 500;
+      }
+      const baseSpot = state.spot ?? FALLBACK_MANUAL_SPOT;
+      const strike = snapToRealStrike(Math.round(baseSpot / 100) * 100);
+      const isLive = state.mode === 'sim';
+
+      if (isLive) {
+        const cached = state.wsQuotes[`P_${strike}`];
+        const hasCached = cached != null && Number.isFinite(Number(cached));
+        const price = hasCached ? Number(cached) : 0;
+        state.legs.push(createLeg({
+          type: 'P',
+          side: 'S',
+          qty: 1,
+          strike,
+          entry: price,
+          market: price,
+          autoFillEntry: !hasCached,
+        }));
+        updateAllVisuals(false);
+        sendSubscriptionToWS();
+        return;
+      }
+
+      const { T } = getExactTimeParams();
       const r = state.riskFreePct / 100;
-      const est = Math.max(1, Math.round(bsPrice(state.spot, atm, T, r, DEFAULT_IV_FALLBACK, 'C') * 2) / 2);
+      const est = Math.max(1, Math.round(bsPrice(baseSpot, strike, T, r, DEFAULT_IV_FALLBACK, 'P') * 2) / 2);
       state.legs.push(createLeg({
-        type: 'C',
+        type: 'P',
         side: 'S',
         qty: 1,
-        strike: atm,
+        strike,
         entry: est,
         market: est,
+        autoFillEntry: false,
       }));
       updateAllVisuals(false);
     });
 
-    /* Delegated leg input & remove handlers */
+    /* Delegated leg remove handler */
     dom.legsList.addEventListener('click', (ev) => {
       const btn = ev.target.closest('[data-action="remove"]');
       if (!btn) return;
@@ -1370,8 +1812,10 @@
       const id = Number(row.dataset.legId);
       state.legs = state.legs.filter((l) => l.id !== id);
       updateAllVisuals(false);
+      if (state.mode === 'sim') sendSubscriptionToWS();
     });
 
+    /* Delegated leg input handler */
     dom.legsList.addEventListener('input', (ev) => {
       const target = ev.target;
       const field = target.dataset.field;
@@ -1383,12 +1827,36 @@
 
       if (field === 'type' || field === 'side') {
         leg[field] = target.value;
-        if (field === 'type') recalcLegIVFromMarket(leg);
+        if (field === 'type') {
+          if (state.mode === 'sim') {
+            const cached = state.wsQuotes[`${leg.type}_${Math.round(Number(leg.strike))}`];
+            if (cached != null && Number.isFinite(Number(cached))) {
+              leg.market = Number(cached);
+            }
+            scheduleSubscriptionToWS();
+          }
+          recalcLegIVFromMarket(leg);
+        }
       } else {
         const num = Number(target.value);
         if (!Number.isFinite(num) || num < 0) return;
-        leg[field] = field === 'qty' ? Math.max(0, Math.round(num)) : num;
-        if (field === 'market' || field === 'strike') {
+        if (field === 'qty') {
+          leg.qty = Math.max(0, Math.round(num));
+        } else if (field === 'entry') {
+          leg.entry = num;
+          leg.autoFillEntry = false;
+        } else if (field === 'market') {
+          leg.market = num;
+          recalcLegIVFromMarket(leg);
+        } else if (field === 'strike') {
+          leg.strike = num;
+          if (state.mode === 'sim' && num >= 1000) {
+            const cached = state.wsQuotes[`${leg.type}_${Math.round(num)}`];
+            if (cached != null && Number.isFinite(Number(cached))) {
+              leg.market = Number(cached);
+            }
+            scheduleSubscriptionToWS();
+          }
           recalcLegIVFromMarket(leg);
         }
       }
@@ -1398,6 +1866,14 @@
       const series = computeSeriesData();
       renderMatrix(series);
       scheduleChartRedraw();
+    });
+
+    /* Flush subscription immediately when strike/type selection completes */
+    dom.legsList.addEventListener('change', (ev) => {
+      const field = ev.target.dataset?.field;
+      if (state.mode === 'sim' && (field === 'type' || field === 'strike')) {
+        sendSubscriptionToWS();
+      }
     });
 
     /* IV offset slider */
@@ -1433,7 +1909,7 @@
       const v = Number(dom.riskFree.value);
       if (Number.isFinite(v) && v >= 0) {
         state.riskFreePct = v;
-        for (const leg of state.legs) recalcLegIVFromMarket(leg);
+        recalcAllIVs();
         syncLegDisplaysInPlace();
         renderKPIs();
         renderMatrix(computeSeriesData());
@@ -1485,15 +1961,16 @@
 
     /* Responsive HiDPI resize */
     const ro = new ResizeObserver(() => scheduleChartRedraw());
-    Object.values(dom.canvases).forEach((c) => ro.observe(c.parentElement));
+    Object.values(dom.canvases).forEach((c) => {
+      if (c && c.parentElement) ro.observe(c.parentElement);
+    });
   }
 
   function init() {
-    state.legs = buildStrategyLegs('short-put');
-    seedInitialTicks();
     bindEvents();
     updateAllVisuals(false);
-    startSimulation();
+    connectWebSocket();
+    startTimeDecayTimer();
   }
 
   init();
