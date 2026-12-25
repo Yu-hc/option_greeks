@@ -48,21 +48,60 @@ export function scheduleSubscriptionToWS() {
         sendSubscriptionToWS();
     }, 250);
 }
+function mergeIncomingTicks(tickList) {
+    if (!Array.isArray(tickList) || tickList.length === 0) return;
+
+    for (const t of tickList) {
+        if (!t) continue;
+        const seq = Number(t.seq);
+        const price = Number(t.price);
+        if (!Number.isFinite(seq) || seq <= state.lastTickSeq) continue;
+        if (!Number.isFinite(price) || price <= 0) continue;
+
+        const prevPrice = state.ticks.length > 0 ? state.ticks[0].price : price;
+
+        state.ticks.unshift({
+            seq,
+            time: t.time || fmtPayloadTime(t.datetime),
+            price,
+            delta: price - prevPrice,
+            vol: t.volume != null ? Number(t.volume) : null,
+            totalVol: t.total_volume != null ? Number(t.total_volume) : null,
+        });
+        state.lastTickSeq = seq;
+        if (t.time) state.lastTickTime = t.time;
+    }
+
+    while (state.ticks.length > MAX_TICKS) state.ticks.pop();
+}
 
 function scheduleTickRender(payload) {
     if (!state.pendingPayload) {
         state.pendingPayload = {
             ...payload,
             quotes: payload.quotes ? { ...payload.quotes } : undefined,
+            ticks: Array.isArray(payload.ticks)
+                ? [...payload.ticks]
+                : undefined,
+            new_ticks: Array.isArray(payload.new_ticks)
+                ? [...payload.new_ticks]
+                : [],
         };
     } else {
-        const prevQuotes = state.pendingPayload.quotes || {};
+        const prev = state.pendingPayload;
+        const prevQuotes = prev.quotes || {};
         state.pendingPayload = {
-            ...state.pendingPayload,
+            ...prev,
             ...payload,
             quotes: payload.quotes
                 ? { ...prevQuotes, ...payload.quotes }
-                : state.pendingPayload.quotes,
+                : prev.quotes,
+            ticks: Array.isArray(payload.ticks)
+                ? [...payload.ticks]
+                : prev.ticks,
+            new_ticks: Array.isArray(payload.new_ticks)
+                ? prev.new_ticks.concat(payload.new_ticks)
+                : prev.new_ticks,
         };
     }
 
@@ -119,32 +158,47 @@ function applyIncomingTick(payload) {
         state.prevClose = state.spot;
     }
 
-    const tickTime = fmtPayloadTime(payload.ts);
-    const shouldPushTick =
-        validSpot &&
-        (state.ticks.length === 0 ||
-            payload.ts !== state.lastTickRawTs ||
-            state.spot !== prevSpot);
+    const hasServerTickFeed =
+        payload.type === "snapshot" ||
+        payload.type === "update" ||
+        Array.isArray(payload.ticks) ||
+        Array.isArray(payload.new_ticks);
 
-    if (shouldPushTick) {
-        const move = prevSpot != null ? state.spot - prevSpot : 0;
-        const vol = payload.vol ?? payload.volume ?? null;
-        const totalVol = payload.total_vol ?? payload.totalVol ?? null;
+    if (hasServerTickFeed) {
+        // 先套用 snapshot 的 ticks，再套用 update 的 new_ticks（seq 去重）
+        mergeIncomingTicks(payload.ticks);
+        mergeIncomingTicks(payload.new_ticks);
+        if (payload.spot_time) {
+            state.lastTickTime = payload.spot_time;
+        } else if (payload.ts != null && !state.lastTickTime) {
+            state.lastTickTime = fmtPayloadTime(payload.ts);
+        }
+        state.lastTickRawTs = payload.ts ?? state.lastTickRawTs;
+    } else {
+        // Fallback for legacy payloads without ticks / new_ticks
+        const tickTime = fmtPayloadTime(payload.ts);
+        const shouldPushTick =
+            validSpot &&
+            (state.ticks.length === 0 ||
+                payload.ts !== state.lastTickRawTs ||
+                state.spot !== prevSpot);
 
-        state.ticks.unshift({
-            time: tickTime,
-            price: state.spot,
-            delta: move,
-            vol: vol != null ? Number(vol) : null,
-            totalVol: totalVol != null ? Number(totalVol) : null,
-        });
-        if (state.ticks.length > MAX_TICKS) state.ticks.pop();
+        if (shouldPushTick) {
+            const move = prevSpot != null ? state.spot - prevSpot : 0;
+            const vol = payload.vol ?? payload.volume ?? null;
+            const totalVol = payload.total_vol ?? payload.totalVol ?? null;
 
-        state.lastTickTime = tickTime;
-        state.lastTickRawTs = payload.ts ?? null;
-    } else if (payload.ts != null) {
-        state.lastTickTime = tickTime;
-        state.lastTickRawTs = payload.ts;
+            state.ticks.unshift({
+                time: tickTime,
+                price: state.spot,
+                delta: move,
+                vol: vol != null ? Number(vol) : null,
+                totalVol: totalVol != null ? Number(totalVol) : null,
+            });
+            if (state.ticks.length > MAX_TICKS) state.ticks.pop();
+            state.lastTickTime = tickTime;
+            state.lastTickRawTs = payload.ts ?? null;
+        }
     }
 
     if (validSpot) {
@@ -225,6 +279,8 @@ export function connectWebSocket() {
     ws.onopen = () => {
         if (state.wsConn !== ws) return;
         state.wsStatus = "open";
+        state.ticks = [];
+        state.lastTickSeq = 0;
         renderMasthead();
         sendSubscriptionToWS();
     };

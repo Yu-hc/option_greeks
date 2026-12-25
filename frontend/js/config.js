@@ -44,6 +44,9 @@ export const state = {
     rafPending: false,
     cachedSeries: null,
     cachedMatrixRows: [],
+    lastTickTime: "",
+    lastTickRawTs: null,
+    lastTickSeq: 0,
 };
 
 /* DOM references (matches new app_.js interface 1:1) */

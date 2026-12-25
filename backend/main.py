@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +20,8 @@ load_dotenv()
 API_KEY = os.environ["API_KEY"]
 SECRET_KEY = os.environ["SECRET_KEY"]
 
+MAX_TICK_HISTORY = 200  # 保留最近 200 筆逐筆成交（固定記憶體上限）
+
 api = sj.Shioaji()
 
 state_lock = threading.Lock()
@@ -30,6 +33,13 @@ def mark_dirty():
     state_dirty = True
 
 
+def _to_int(val, default: int = 0) -> int:
+    """安全轉型 int / Enum / None"""
+    if val is None:
+        return default
+    return int(getattr(val, "value", val))
+
+
 # 儲存主執行緒的 asyncio Loop，供 Shioaji 背景執行緒跨執行緒推播
 main_loop: asyncio.AbstractEventLoop | None = None
 
@@ -39,14 +49,49 @@ code_to_ui_key: dict[str, str] = {}
 subscribed_codes: set[str] = set()
 txf_target_code: str = "TXFR1"
 
+# 逐筆成交緩衝區（皆須在 state_lock 保護下讀寫）
+tick_seq = 0
+tick_history: deque[dict] = deque(maxlen=MAX_TICK_HISTORY)
+pending_ticks: deque[dict] = deque(maxlen=MAX_TICK_HISTORY)
+
 # 最新盤中報價狀態
 market_state: dict = {
-    "spot": None,  # 移除原本的 48500.0，完全等待 TXFR1 API 填入
+    "spot": None,  # 等待 TXFR1 API 填入
+    "spot_time": None,  # 最新 TXFR1 成交時間 (HH:MM:SS.mmm)
     "delivery_month": None,  # 近月月份，例如 "202612"
     "delivery_date": None,  # 實際到期結算日，例如 "2026/12/16"
     "strikes": [],  # 近月實際可交易的履約價清單
     "quotes": {},
 }
+
+
+def append_tick(
+    code: str,
+    price: float,
+    volume: int,
+    total_volume: int,
+    dt: datetime,
+    tick_type: int = 0,
+    ui_key: str | None = None,
+) -> dict:
+    """需在 state_lock 保護下呼叫：寫入歷史緩衝與待推播佇列"""
+    global tick_seq
+    tick_seq += 1
+    entry = {
+        "seq": tick_seq,
+        "code": code,
+        "ui_key": ui_key,  # TXFR1 為 None；選擇權為例如 "P_49000"
+        "price": price,
+        "volume": volume,
+        "total_volume": total_volume,
+        "tick_type": tick_type,  # 1=外盤, 2=內盤, 0=無法判定
+        "time": dt.strftime("%H:%M:%S.%f")[:-3],
+        "datetime": dt.isoformat(sep=" ", timespec="milliseconds"),
+    }
+    tick_history.append(entry)
+    pending_ticks.append(entry)
+    mark_dirty()
+    return entry
 
 
 # ─── WebSocket 連線管理 ────────────────────────────────────────────────────────
@@ -75,21 +120,35 @@ manager = ConnectionManager()
 
 
 async def broadcast_loop():
-    """每 150ms 檢查一次是否有新 Tick，有的話安全複製快照並推播給所有前端"""
+    """每 150ms 檢查一次是否有新報價或新 Tick，安全複製快照並推播增量給所有前端"""
     global state_dirty
     while True:
         await asyncio.sleep(0.15)
-        if state_dirty and manager.active_connections:
-            with state_lock:
-                snapshot = {
-                    "spot": market_state["spot"],
-                    "delivery_month": market_state["delivery_month"],
-                    "delivery_date": market_state["delivery_date"],
-                    "quotes": dict(market_state["quotes"]),
-                    "ts": time.time(),
-                }
+        if not state_dirty:
+            continue
+
+        with state_lock:
+            if not manager.active_connections:
+                # 無前端連線時仍保留 tick_history 供下次連線讀取，只清空待推播佇列
+                pending_ticks.clear()
                 state_dirty = False
-            await manager.broadcast(snapshot)
+                continue
+
+            new_ticks = list(pending_ticks)
+            pending_ticks.clear()
+            snapshot = {
+                "type": "update",
+                "spot": market_state["spot"],
+                "spot_time": market_state["spot_time"],
+                "delivery_month": market_state["delivery_month"],
+                "delivery_date": market_state["delivery_date"],
+                "quotes": dict(market_state["quotes"]),
+                "new_ticks": new_ticks,  # 本區間新增的逐筆成交（舊→新）
+                "ts": time.time(),
+            }
+            state_dirty = False
+
+        await manager.broadcast(snapshot)
 
 
 # ─── Shioaji 即時回呼 (執行於 Shioaji 背景 Thread) ──────────────────────────────
@@ -99,23 +158,48 @@ def on_tick(exchange: Exchange, tick: TickFOPv1):
         return
 
     price = float(tick.close)
+    raw_dt = getattr(tick, "datetime", None)
+    tick_dt = raw_dt if isinstance(raw_dt, datetime) else datetime.now()
+    volume = _to_int(getattr(tick, "volume", 0))
+    total_volume = _to_int(getattr(tick, "total_volume", 0))
+    tick_type = _to_int(getattr(tick, "tick_type", 0))
+
     print(
-        f"{tick.datetime} | {tick.code} | 成交價: {price} | 單量: {tick.volume} | 總量: {tick.total_volume}",
+        f"{tick_dt} | {tick.code} | 成交價: {price} | 單量: {volume} | 總量: {total_volume}",
         flush=True,
     )
 
-    # 1. 若為台指期近月 (TXFR1)，更新現貨/期貨基準價 spot
+    # 1. 若為台指期近月 (TXFR1)，更新現貨/期貨基準價 spot 並記錄 Tick 歷史
     if tick.code in ("TXFR1", txf_target_code):
-        with state_lock:
-            market_state["spot"] = price
-            mark_dirty()
+        if price > 0:
+            with state_lock:
+                market_state["spot"] = price
+                market_state["spot_time"] = tick_dt.strftime("%H:%M:%S.%f")[:-3]
+                append_tick(
+                    code=tick.code,
+                    price=price,
+                    volume=volume,
+                    total_volume=total_volume,
+                    dt=tick_dt,
+                    tick_type=tick_type,
+                )
         return
 
-        # 2. 已訂閱的選擇權腳位 -> 更新對應權利金
+    # 2. 已訂閱的選擇權腳位 -> 更新對應權利金
     ui_key = code_to_ui_key.get(tick.code)
     if ui_key and price > 0:
         with state_lock:
             market_state["quotes"][ui_key] = price
+            # 若希望選擇權逐筆也混入同一份 tick_history 推播，取消下方註解：
+            # append_tick(
+            #     code=tick.code,
+            #     price=price,
+            #     volume=volume,
+            #     total_volume=total_volume,
+            #     dt=tick_dt,
+            #     tick_type=tick_type,
+            #     ui_key=ui_key,
+            # )
             mark_dirty()
 
 
@@ -244,14 +328,25 @@ async def lifespan(app: FastAPI):
                 snap_dt = datetime.fromtimestamp(sec, tz=UTC).replace(
                     microsecond=nsec // 1000, tzinfo=None
                 )
+                volume = _to_int(getattr(snap, "volume", 0))
+                total_volume = _to_int(getattr(snap, "total_volume", 0))
                 print(
-                    f"{snap_dt} | {snap.code} | 成交價: {snap.close} | 單量: {snap.volume} | 總量: {snap.total_volume}",
+                    f"{snap_dt} | {snap.code} | 成交價: {snap.close} | 單量: {volume} | 總量: {total_volume}",
                     flush=True,
                 )
                 if snap.close and float(snap.close) > 0:
+                    spot_price = float(snap.close)
                     with state_lock:
-                        market_state["spot"] = float(snap.close)
-                        mark_dirty()
+                        market_state["spot"] = spot_price
+                        market_state["spot_time"] = snap_dt.strftime("%H:%M:%S.%f")[:-3]
+                        append_tick(
+                            code=getattr(snap, "code", "TXFR1"),
+                            price=spot_price,
+                            volume=volume,
+                            total_volume=total_volume,
+                            dt=snap_dt,
+                            tick_type=_to_int(getattr(snap, "tick_type", 0)),
+                        )
         except Exception as e:
             print(f"TXFR1 Snapshot 查詢失敗: {e}", flush=True)
         api.subscribe(contract=txf_contract, quote_type=sj.QuoteType.Tick)  # type: ignore
@@ -273,7 +368,6 @@ async def lifespan(app: FastAPI):
             api.logout()
 
 
-# abc
 app = FastAPI(title="TXO Intraday Shioaji Server", lifespan=lifespan)
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -288,11 +382,14 @@ def serve_index():
 def get_market_snapshot() -> dict:
     with state_lock:
         return {
+            "type": "snapshot",
             "spot": market_state["spot"],
+            "spot_time": market_state["spot_time"],
             "delivery_month": market_state["delivery_month"],
             "delivery_date": market_state["delivery_date"],
             "strikes": list(market_state["strikes"]),
             "quotes": dict(market_state["quotes"]),
+            "ticks": list(tick_history),  # 完整滾動歷史（舊→新，最多 200 筆）
             "ts": time.time(),
         }
 
@@ -302,7 +399,7 @@ async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     print("前端網頁已成功連線 WebSocket！")
     try:
-        # 連線時立即發送啟動時抓到的最新期貨價與報價
+        # 連線時立即發送最新期貨價、報價與已累積的 tick_history
         await websocket.send_text(json.dumps(get_market_snapshot()))
 
         while True:
