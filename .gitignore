@@ -16,3 +16,6 @@ wheels/
 # Virtual environments
 .venv
 shioaji.log
+
+ssh-key.key
+ssh-key.pub
