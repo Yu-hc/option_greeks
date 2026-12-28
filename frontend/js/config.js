@@ -3,7 +3,8 @@
 /* =====================================================================
  * Configuration, Constants, Shared State & DOM References
  * ===================================================================== */
-export const WS_URL = "ws://127.0.0.1:8000/ws/quotes";
+const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+export const WS_URL = `${wsProtocol}//${location.host}/ws/quotes`;
 export const MAX_TICKS = 60;
 export const TRADING_DAYS_PER_YEAR = 252;
 export const TRADING_HOURS_PER_DAY = 19; // 台指期日盤 5 小時 + 夜盤 14 小時
