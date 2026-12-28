@@ -134,6 +134,31 @@
 
         <main class="workspace">
             <aside class="rail" aria-label="部位設定與 Tick 明細">
+                <section class="panel" aria-labelledby="ticks-title">
+                    <div class="panel-header">
+                        <h2 id="ticks-title">近月 Tick 明細</h2>
+                        <span class="panel-hint">點選列可鎖定價格</span>
+                    </div>
+
+                    <div
+                        class="tick-scroll"
+                        tabindex="0"
+                        aria-label="可滑動的台指期貨近月 Tick 資料表"
+                    >
+                        <table class="data-table tick-table">
+                            <thead>
+                                <tr>
+                                    <th scope="col">時間</th>
+                                    <th scope="col" class="num">成交價</th>
+                                    <th scope="col" class="num">跳動</th>
+                                    <th scope="col" class="num">單量</th>
+                                    <th scope="col" class="num">總量</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tick-tbody"></tbody>
+                        </table>
+                    </div>
+                </section>
                 <section class="panel" aria-labelledby="positions-title">
                     <div class="panel-header">
                         <h2 id="positions-title">選擇權部位</h2>
@@ -323,32 +348,6 @@
                             採 Black-Scholes 盤中連續時間定價，依自然日 365
                             天（每日 24 小時）年化。
                         </p>
-                    </div>
-                </section>
-
-                <section class="panel" aria-labelledby="ticks-title">
-                    <div class="panel-header">
-                        <h2 id="ticks-title">近月 Tick 明細</h2>
-                        <span class="panel-hint">點選列可鎖定價格</span>
-                    </div>
-
-                    <div
-                        class="tick-scroll"
-                        tabindex="0"
-                        aria-label="可滑動的台指期貨近月 Tick 資料表"
-                    >
-                        <table class="data-table tick-table">
-                            <thead>
-                                <tr>
-                                    <th scope="col">時間</th>
-                                    <th scope="col" class="num">成交價</th>
-                                    <th scope="col" class="num">跳動</th>
-                                    <th scope="col" class="num">單量</th>
-                                    <th scope="col" class="num">總量</th>
-                                </tr>
-                            </thead>
-                            <tbody id="tick-tbody"></tbody>
-                        </table>
                     </div>
                 </section>
             </aside>
